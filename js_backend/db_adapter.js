@@ -1,0 +1,681 @@
+/**
+ * Synchronous Python sqlite3.Connection / Cursor adapter supporting:
+ * 1. Local Node.js built-in node:sqlite (DatabaseSync)
+ * 2. Cloudflare Durable Object SQLite (ctx.storage.sql)
+ * 3. Cloudflare D1 buffered adapter (for env.DB)
+ */
+
+const _nodeSqlite =
+  typeof process !== "undefined" && typeof process.getBuiltinModule === "function"
+    ? process.getBuiltinModule("node:sqlite")
+    : null;
+const _nodeFs =
+  typeof process !== "undefined" && typeof process.getBuiltinModule === "function"
+    ? process.getBuiltinModule("node:fs")
+    : null;
+const _nodePath =
+  typeof process !== "undefined" && typeof process.getBuiltinModule === "function"
+    ? process.getBuiltinModule("node:path")
+    : null;
+
+export function normalizeParam(v) {
+  if (v === undefined) return null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  return v;
+}
+
+export function normalizeParams(params) {
+  if (params === undefined || params === null) return [];
+  if (Array.isArray(params)) return params.map(normalizeParam);
+  return [normalizeParam(params)];
+}
+
+/**
+ * Mimics Python sqlite3.Row:
+ * - Enumerable column properties (row.player_id, Object.keys(row), { ...row })
+ * - Non-enumerable positional properties (row[0], row[1], row.length)
+ * - Iterable via [Symbol.iterator]
+ */
+export function makeRow(rawObj, colNames = null) {
+  if (!rawObj || typeof rawObj !== "object") return rawObj;
+  const cols = colNames && colNames.length ? colNames : Object.keys(rawObj);
+  const row = {};
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i];
+    row[col] = rawObj[col];
+  }
+  for (let i = 0; i < cols.length; i++) {
+    const col = cols[i];
+    Object.defineProperty(row, i, {
+      value: rawObj[col],
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  Object.defineProperty(row, "length", {
+    value: cols.length,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(row, Symbol.iterator, {
+    enumerable: false,
+    value: function* () {
+      for (let i = 0; i < cols.length; i++) {
+        yield rawObj[cols[i]];
+      }
+    },
+  });
+  return row;
+}
+
+function stripSqlStringsAndComments(sql) {
+  return String(sql || "")
+    .replace(/--[^\n]*/g, " ")
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/'(?:''|[^'])*'/g, "''")
+    .replace(/"(?:""|[^"])*"/g, '""');
+}
+
+export function isReturningQuery(sql) {
+  const clean = stripSqlStringsAndComments(sql).trim().toUpperCase();
+  if (
+    clean.startsWith("SELECT") ||
+    clean.startsWith("PRAGMA") ||
+    clean.startsWith("WITH") ||
+    clean.startsWith("EXPLAIN")
+  ) {
+    return true;
+  }
+  return /\bRETURNING\b/.test(clean);
+}
+
+export class SqlCursor {
+  constructor(conn) {
+    this._conn = conn;
+    this._rows = [];
+    this._idx = 0;
+    this.rowcount = 0;
+    this.lastrowid = 0;
+  }
+
+  execute(sql, params = []) {
+    const res = this._conn._runQuery(sql, normalizeParams(params));
+    this._rows = res.rows || [];
+    this._idx = 0;
+    this.rowcount = res.changes ?? this._rows.length;
+    this.lastrowid = res.lastInsertRowid ?? 0;
+    return this;
+  }
+
+  executemany(sql, seqOfParams) {
+    let total = 0;
+    for (const p of seqOfParams || []) {
+      const res = this._conn._runQuery(sql, normalizeParams(p));
+      total += res.changes ?? 0;
+    }
+    this._rows = [];
+    this._idx = 0;
+    this.rowcount = total;
+    return this;
+  }
+
+  fetchone() {
+    if (this._idx >= this._rows.length) return null;
+    return this._rows[this._idx++];
+  }
+
+  fetchall() {
+    if (this._idx >= this._rows.length) return [];
+    const rest = this._rows.slice(this._idx);
+    this._idx = this._rows.length;
+    return rest;
+  }
+
+  [Symbol.iterator]() {
+    return this.fetchall()[Symbol.iterator]();
+  }
+}
+
+export class NodeSqliteConnection {
+  constructor(db) {
+    this._db = db;
+    this._stmts = new Map();
+    this._inTx = false;
+  }
+
+  _stmt(sql) {
+    let s = this._stmts.get(sql);
+    if (!s) {
+      s = this._db.prepare(sql);
+      this._stmts.set(sql, s);
+    }
+    return s;
+  }
+
+  begin() {
+    if (!this._inTx && !this._db.isTransaction) {
+      try {
+        this._db.exec("BEGIN");
+        this._inTx = true;
+      } catch {
+        // ignore if already in tx
+      }
+    }
+  }
+
+  _ensureTx() {
+    if (!this._inTx && !this._db.isTransaction) {
+      this.begin();
+    }
+  }
+
+  _runQuery(sql, params) {
+    const trimmed = String(sql || "").trim();
+    if (!trimmed) return { rows: [], changes: 0 };
+
+    // Multi-statement DDL without bindings
+    if (params.length === 0 && /;[\s\S]*\S/.test(trimmed)) {
+      this._db.exec(trimmed);
+      return { rows: [], changes: 0 };
+    }
+
+    const stmt = this._stmt(trimmed);
+    if (isReturningQuery(trimmed)) {
+      let colNames = null;
+      if (typeof stmt.columns === "function") {
+        try {
+          colNames = stmt.columns().map((c) => c.name);
+        } catch {
+          colNames = null;
+        }
+      }
+      const rawRows = stmt.all(...params);
+      const rows = rawRows.map((r) => makeRow(r, colNames));
+      return { rows, changes: rows.length };
+    }
+
+    if (this._autoTx && isWriteQuery(trimmed)) {
+      this._ensureTx();
+    }
+    const info = stmt.run(...params);
+    return {
+      rows: [],
+      changes: Number(info?.changes ?? 0),
+      lastInsertRowid: Number(info?.lastInsertRowid ?? 0),
+    };
+  }
+
+  execute(sql, params = []) {
+    return new SqlCursor(this).execute(sql, params);
+  }
+
+  executemany(sql, seqOfParams) {
+    return new SqlCursor(this).executemany(sql, seqOfParams);
+  }
+
+  exec(sql) {
+    this._db.exec(String(sql));
+  }
+
+  cursor() {
+    return new SqlCursor(this);
+  }
+
+  commit() {
+    if (this._inTx) {
+      try {
+        this._db.exec("COMMIT");
+      } catch {
+        // ignore if no active tx
+      }
+      this._inTx = false;
+    }
+  }
+
+  rollback() {
+    if (this._inTx) {
+      try {
+        this._db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      this._inTx = false;
+    }
+  }
+
+  close() {
+    this._stmts.clear();
+    if (this._db && typeof this._db.close === "function") {
+      try {
+        this._db.close();
+      } catch {
+        // ignore double close
+      }
+    }
+  }
+}
+
+export class NodeSqliteDB {
+  constructor(dbPath) {
+    if (!_nodeSqlite) {
+      throw new Error("node:sqlite is unavailable in this runtime");
+    }
+    this.dbPath = String(dbPath);
+    if (_nodeFs && _nodePath && this.dbPath !== ":memory:") {
+      _nodeFs.mkdirSync(_nodePath.dirname(this.dbPath), { recursive: true });
+    }
+    this._sharedDb = new _nodeSqlite.DatabaseSync(this.dbPath);
+    this._sharedDb.exec("PRAGMA busy_timeout=5000;");
+    if (this.dbPath !== ":memory:") {
+      this._sharedDb.exec("PRAGMA journal_mode=WAL;");
+      this._sharedDb.exec("PRAGMA synchronous=NORMAL;");
+    }
+    this._sharedDb.exec("PRAGMA temp_store=MEMORY;");
+    this._sharedDb.exec("PRAGMA cache_size=-8000;");
+    this._sharedDb.exec("PRAGMA foreign_keys=ON;");
+    this._sharedConn = new NodeSqliteConnection(this._sharedDb);
+    this._sharedConn._autoTx = true;
+  }
+
+  getConnection() {
+    const shared = this._sharedConn;
+    return {
+      execute: (sql, params) => shared.execute(sql, params),
+      executemany: (sql, seq) => shared.executemany(sql, seq),
+      exec: (sql) => shared.exec(sql),
+      cursor: () => shared.cursor(),
+      begin: () => shared.begin(),
+      commit: () => shared.commit(),
+      rollback: () => shared.rollback(),
+      _runQuery: (sql, params) => shared._runQuery(sql, params),
+      close: () => {
+        if (shared._inTx) shared.commit();
+      },
+    };
+  }
+
+  close() {
+    if (this._sharedConn) {
+      if (this._sharedConn._inTx) this._sharedConn.commit();
+      this._sharedConn.close();
+      this._sharedConn = null;
+      this._sharedDb = null;
+    }
+  }
+}
+
+/**
+ * Cloudflare Durable Object SQLite (ctx.storage.sql) synchronous Connection adapter.
+ */
+export class CloudflareSqlStorageConn {
+  constructor(sqlStorage) {
+    this._sql = sqlStorage;
+    this._writes = [];
+  }
+
+  _runQuery(sql, params) {
+    const trimmed = String(sql || "").trim();
+    if (!trimmed) return { rows: [], changes: 0 };
+
+    // Handle multi-statement schema init
+    if (params.length === 0 && /;[\s\S]*\S/.test(trimmed)) {
+      const stmts = trimmed
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const s of stmts) {
+        this._sql.exec(s);
+      }
+      return { rows: [], changes: 0 };
+    }
+
+    const res = this._sql.exec(trimmed, ...params);
+    if (isReturningQuery(trimmed)) {
+      const colNames = Array.isArray(res.columnNames) ? res.columnNames : null;
+      const rawRows = res.toArray();
+      const rows = rawRows.map((r) => makeRow(r, colNames));
+      return { rows, changes: rows.length };
+    }
+    return {
+      rows: [],
+      changes: Number(res.rowsWritten ?? 0),
+    };
+  }
+
+  execute(sql, params = []) {
+    return new SqlCursor(this).execute(sql, params);
+  }
+
+  executemany(sql, seqOfParams) {
+    return new SqlCursor(this).executemany(sql, seqOfParams);
+  }
+
+  exec(sql) {
+    this._runQuery(sql, []);
+  }
+
+  cursor() {
+    return new SqlCursor(this);
+  }
+
+  commit() {}
+  rollback() {}
+  close() {}
+}
+
+/**
+ * Cloudflare D1 buffered connection:
+ * Stores queued write statements for async batch flushing via flushToD1(d1).
+ * For full synchronous SQL compatibility on Cloudflare Workers, prefer
+ * Cloudflare Durable Object SQLite (CloudflareSqlStorageConn).
+ */
+export class CloudflareD1BufferedConn {
+  constructor(d1Database, memoryBackingConn = null) {
+    this._d1 = d1Database;
+    this._backing = memoryBackingConn;
+    this._writeQueue = [];
+  }
+
+  _runQuery(sql, params) {
+    if (!isReturningQuery(sql)) {
+      this._writeQueue.push({ sql, params });
+    }
+    if (this._backing) {
+      return this._backing._runQuery(sql, params);
+    }
+    return { rows: [], changes: 0 };
+  }
+
+  execute(sql, params = []) {
+    return new SqlCursor(this).execute(sql, params);
+  }
+
+  executemany(sql, seqOfParams) {
+    return new SqlCursor(this).executemany(sql, seqOfParams);
+  }
+
+  exec(sql) {
+    if (this._backing) this._backing.exec(sql);
+  }
+
+  cursor() {
+    return new SqlCursor(this);
+  }
+
+  async flushToD1() {
+    if (!this._d1 || this._writeQueue.length === 0) return;
+    const stmts = this._writeQueue.map((w) => this._d1.prepare(w.sql).bind(...w.params));
+    this._writeQueue = [];
+    await this._d1.batch(stmts);
+  }
+
+  commit() {}
+  rollback() {
+    this._writeQueue = [];
+  }
+  close() {}
+}
+
+export function normalizeTursoPipelineUrl(rawUrl) {
+  let u = String(rawUrl || "").trim();
+  if (!u) return "";
+  if (u.startsWith("libsql://")) {
+    u = "https://" + u.slice("libsql://".length);
+  }
+  u = u.replace(/\/+$/, "");
+  if (!u.endsWith("/v2/pipeline")) {
+    u += "/v2/pipeline";
+  }
+  return u;
+}
+
+function encodeTursoArg(v) {
+  if (v === null || v === undefined) return { type: "null" };
+  if (typeof v === "boolean") return { type: "integer", value: v ? "1" : "0" };
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return { type: "null" };
+    if (Number.isInteger(v)) return { type: "integer", value: String(v) };
+    return { type: "float", value: v };
+  }
+  return { type: "text", value: String(v) };
+}
+
+function decodeTursoCell(cell) {
+  if (!cell || cell.type === "null") return null;
+  if (cell.type === "integer" || cell.type === "float") return Number(cell.value);
+  return cell.value ?? null;
+}
+
+export class TursoHttpClient {
+  constructor(dbUrl, authToken) {
+    this.pipelineUrl = normalizeTursoPipelineUrl(dbUrl);
+    this.authToken = String(authToken || "").trim();
+  }
+
+  isConfigured() {
+    return Boolean(this.pipelineUrl && this.authToken);
+  }
+
+  async executeBatch(statements, opts = {}) {
+    if (!this.isConfigured() || !statements || statements.length === 0) {
+      return [];
+    }
+    const timeoutMs = Math.max(5000, Number(opts?.timeoutMs) || 25000);
+    const maxAttempts = Math.max(1, Number(opts?.retries) || 4);
+    const requests = statements.map((s) => ({
+      type: "execute",
+      stmt: {
+        sql: String(s.sql),
+        args: (s.params || []).map(encodeTursoArg),
+      },
+    }));
+    requests.push({ type: "close" });
+    const payload = JSON.stringify({ requests });
+
+    let json = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ac ? setTimeout(() => ac.abort(new Error("Turso HTTP request timed out")), timeoutMs) : null;
+      try {
+        const res = await fetch(this.pipelineUrl, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${this.authToken}`,
+            "Content-Type": "application/json",
+          },
+          body: payload,
+          ...(ac ? { signal: ac.signal } : {}),
+        });
+        if (!res.ok) {
+          if (![429, 500, 502, 503, 504, 520, 521, 522, 523, 524].includes(res.status) || attempt === maxAttempts - 1) {
+            const txt = await res.text().catch(() => "");
+            throw new Error(`Turso HTTP ${res.status}: ${txt.slice(0, 200)}`);
+          }
+          lastErr = new Error(`Turso HTTP ${res.status}`);
+        } else {
+          json = await res.json();
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+        if (attempt === maxAttempts - 1 || String(err?.message || "").startsWith("Turso HTTP ")) {
+          throw err;
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
+    }
+    if (!json) {
+      throw lastErr || new Error("Turso request failed");
+    }
+    const results = json?.results || [];
+    const parsed = [];
+    for (let i = 0; i < statements.length; i++) {
+      const item = results[i];
+      if (!item) continue;
+      if (item.type === "error") {
+        throw new Error(`Turso SQL error: ${item.error?.message || JSON.stringify(item.error)}`);
+      }
+      const r = item.response?.result;
+      const cols = (r?.cols || []).map((c) => c.name);
+      const rows = (r?.rows || []).map((rowCells) => {
+        const obj = {};
+        for (let c = 0; c < cols.length; c++) {
+          obj[cols[c]] = decodeTursoCell(rowCells[c]);
+        }
+        return obj;
+      });
+      parsed.push({ cols, rows });
+    }
+    return parsed;
+  }
+}
+
+export function isWriteQuery(sql) {
+  const clean = stripSqlStringsAndComments(sql).trim().toUpperCase();
+  return (
+    clean.startsWith("INSERT") ||
+    clean.startsWith("UPDATE") ||
+    clean.startsWith("DELETE") ||
+    clean.startsWith("REPLACE") ||
+    clean.startsWith("CREATE") ||
+    clean.startsWith("DROP") ||
+    clean.startsWith("ALTER")
+  );
+}
+
+export class TursoWriteRecorderConn {
+  constructor(backingConn) {
+    this._backing = backingConn;
+    this._pendingWrites = [];
+  }
+
+  _recordIfWrite(sql, params) {
+    const trimmed = String(sql || "").trim();
+    if (!trimmed) return;
+    if (isWriteQuery(trimmed)) {
+      this._pendingWrites.push({ sql: trimmed, params: normalizeParams(params) });
+    }
+  }
+
+  execute(sql, params = []) {
+    const cur = this._backing.execute(sql, params);
+    this._recordIfWrite(sql, params);
+    return cur;
+  }
+
+  executemany(sql, seqOfParams) {
+    const cur = this._backing.executemany(sql, seqOfParams);
+    const trimmed = String(sql || "").trim();
+    if (trimmed && isWriteQuery(trimmed)) {
+      for (const p of seqOfParams || []) {
+        this._pendingWrites.push({ sql: trimmed, params: normalizeParams(p) });
+      }
+    }
+    return cur;
+  }
+
+  exec(sql) {
+    this._backing.exec(sql);
+    const stmts = String(sql || "")
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const s of stmts) {
+      this._recordIfWrite(s, []);
+    }
+  }
+
+  cursor() {
+    return new SqlCursor(this);
+  }
+
+  _runQuery(sql, params) {
+    const res = this._backing._runQuery(sql, params);
+    this._recordIfWrite(sql, params);
+    return res;
+  }
+
+  drainWrites() {
+    const out = this._pendingWrites;
+    this._pendingWrites = [];
+    return out;
+  }
+
+  commit() {
+    this._backing.commit();
+  }
+  rollback() {
+    this._pendingWrites = [];
+    this._backing.rollback();
+  }
+  close() {}
+}
+
+export class SqlJsConnection {
+  constructor(sqlJsDb) {
+    this._db = sqlJsDb;
+  }
+
+  _runQuery(sql, params) {
+    const trimmed = String(sql || "").trim();
+    if (!trimmed) return { rows: [], changes: 0 };
+
+    if (params.length === 0 && /;[\s\S]*\S/.test(trimmed)) {
+      this._db.exec(trimmed);
+      return { rows: [], changes: 0 };
+    }
+
+    const stmt = this._db.prepare(trimmed);
+    try {
+      if (params.length > 0) {
+        stmt.bind(params);
+      }
+      if (isReturningQuery(trimmed)) {
+        const colNames = stmt.getColumnNames();
+        const rows = [];
+        while (stmt.step()) {
+          const vals = stmt.get();
+          const rawObj = {};
+          for (let i = 0; i < colNames.length; i++) {
+            rawObj[colNames[i]] = vals[i];
+          }
+          rows.push(makeRow(rawObj, colNames));
+        }
+        return { rows, changes: rows.length };
+      }
+      while (stmt.step()) {
+        // drain
+      }
+      return {
+        rows: [],
+        changes: Number(this._db.getRowsModified() ?? 0),
+      };
+    } finally {
+      stmt.free();
+    }
+  }
+
+  execute(sql, params = []) {
+    return new SqlCursor(this).execute(sql, params);
+  }
+
+  executemany(sql, seqOfParams) {
+    return new SqlCursor(this).executemany(sql, seqOfParams);
+  }
+
+  exec(sql) {
+    this._db.exec(String(sql));
+  }
+
+  cursor() {
+    return new SqlCursor(this);
+  }
+
+  commit() {}
+  rollback() {}
+  close() {}
+}

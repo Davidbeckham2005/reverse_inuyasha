@@ -1,0 +1,1962 @@
+import {
+  _build_self_rank_row,
+  _build_remote_formation,
+  _handle_pvp,
+  _handle_leaderboard,
+  _handle_lightenstar,
+  _handle_glory,
+} from "./rpc_pvp_social_part1.js";
+export { _build_self_rank_row, _build_remote_formation };
+import { HERO_MODELS, normalizeHeroRebornId, nowTs, resolveHeroRebornClassId, uuid4 } from "./runtime_env.js";
+import * as apk_config_engine from "./apk_config_engine.js";
+import * as apk_full_parity_engine from "./apk_full_parity_engine.js";
+import * as apk_story_fap_engine from "./apk_story_fap_engine.js";
+import * as temp_unlimited_config from "./temp_unlimited_config.js";
+import {
+  err,
+  grant_reward_list,
+  load_feature_state,
+  ok,
+  rank_fixtures,
+  save_feature_state,
+  spend_currency,
+  spend_goods,
+  MOCK_GUILD,
+} from "./rpc_common.js";
+import * as rpc_economy_shops from "./rpc_economy_shops.js";
+import * as mp from "./multiplayer_store.js";
+
+/**
+ * Safe integer conversion.
+ */
+function _safe_int(val, defaultVal = 0) {
+  if (val === null || val === undefined || val === "" || typeof val === "object") {
+    return defaultVal;
+  }
+  if (typeof val === "boolean") {
+    return val ? 1 : 0;
+  }
+  const n = Number(val);
+  if (Number.isFinite(n)) {
+    return Math.trunc(n);
+  }
+  const parsed = parseInt(String(val), 10);
+  return Number.isFinite(parsed) ? parsed : defaultVal;
+}
+
+/**
+ * Get argument from array by index.
+ */
+function _arg(data, idx, defaultVal = null) {
+  if (Array.isArray(data) && idx >= 0 && idx < data.length) {
+    return data[idx];
+  }
+  return defaultVal;
+}
+
+/**
+ * Fetch player from database.
+ */
+function _fetch_player(conn, player_id) {
+  const row = conn.execute("SELECT * FROM players WHERE player_id = ?", [player_id]).fetchone();
+  if (!row) {
+    return {
+      player_id,
+      name: `Player_${player_id}`,
+      lv: 1,
+      fap: 10000,
+      gold: 0,
+      diamond: 0,
+      pvp_coin: 0,
+      star_id: 0,
+      star_count: 0,
+      head_image_id: 12010001,
+      fashion_model_id: 0,
+    };
+  }
+  return row;
+}
+
+/**
+ * Extract model ID from slot entry.
+ */
+function _slot_entry_model_id(entry, defaultVal = 12010001) {
+  if (typeof entry === "object" && entry !== null) {
+    return _safe_int(entry.HeroModelId ?? entry.ModelId, defaultVal);
+  }
+  return _safe_int(entry, defaultVal);
+}
+
+/**
+ * Convert slots to hero models array.
+ */
+function _slot_hero_models(slots) {
+  const models = [];
+  for (let idx = 0; idx < slots.length; idx++) {
+    const s = slots[idx];
+    if (!s || typeof s !== "object") continue;
+    const mid = _safe_int(s.ModelId ?? s.HeroModelId ?? 0);
+    if (mid > 0) {
+      models.push({
+        Id: String(s.HeroId ?? `slot_${idx + 1}`),
+        HeroModelId: mid,
+      });
+    }
+  }
+  return models;
+}
+
+/**
+ * Add server/zone/guild/name fields for round32g rank strings.
+ */
+function _round32g_rank_strings(row) {
+  return {
+    ...row,
+    ServerName: "Hòa Bình S1",
+    Zone: "Hòa Bình S1",
+    Guild: "",
+    GuildName: "",
+    Name: String(row.Name ?? ""),
+  };
+}
+
+/**
+ * Normalize rank fixtures from rpc_common.
+ */
+function _normalize_fixtures() {
+  const raw = rank_fixtures();
+  const rows = [];
+  for (let idx = 0; idx < raw.length; idx++) {
+    const item = raw[idx];
+    const row = { ...item };
+    row.PlayerId = row.PlayerId ?? `npc_${idx + 1}`;
+    row.Name = row.Name ?? `Đối thủ ${idx + 1}`;
+    row.Lv = Math.max(10, 60 - idx * 3);
+    row.FAP = Math.max(5000, 120000 - idx * 8000);
+    row.Rank = row.Rank ?? (idx + 1);
+    row.HeadImageId = row.HeadImageId ?? 12010001;
+    row.FashionModelId = row.FashionModelId ?? 0;
+    row.StarId = row.StarId ?? 0;
+    const models = row.SlotHeroModelIdList ?? [12010001];
+    if (Array.isArray(models)) {
+      for (let i = 0; i < models.length; i++) {
+        if (typeof models[i] === "number") {
+          models[i] = { Id: `npc_${idx + 1}_${i + 1}`, HeroModelId: models[i] };
+        }
+      }
+    }
+    rows.push(_round32g_rank_strings(row));
+  }
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Goddess Kiss / Xhzw (xhzw.*)
+// ---------------------------------------------------------------------------
+
+let _XHZW_CONFIG_CACHE = null;
+
+function _load_xhzw_configs() {
+  if (_XHZW_CONFIG_CACHE === null) {
+    const reward_items = apk_config_engine._load_items("XhzwRewardModel.json");
+    const lip_items = apk_config_engine._load_items("XhzwLipRelation.json");
+    const config_items = apk_config_engine._load_items("XhzwConfig.json");
+    const rewards = Object.values(reward_items || {});
+    const lips = Object.values(lip_items || {});
+    const cfg_values = Object.values(config_items || {});
+    const cfg = (cfg_values[0] && typeof cfg_values[0] === "object") ? cfg_values[0] : {};
+    const reward_rows = rewards
+      .filter(r => r && typeof r === "object")
+      .sort((a, b) => _safe_int(a.ID, 0) - _safe_int(b.ID, 0))
+      .slice(0, 10);
+    const lip_integral = {};
+    for (const row of lips) {
+      if (!row || typeof row !== "object") continue;
+      const id = _safe_int(row.ID ?? row.lipNum, 0);
+      const integral = _safe_int(row.integral ?? row.Integral ?? row.perIntegral, 0);
+      lip_integral[id] = integral;
+    }
+    const lip_weights = [];
+    for (const row of lips) {
+      if (!row || typeof row !== "object") continue;
+      const lip = _safe_int(row.ID ?? row.lipNum, 0);
+      const weight = Math.max(0, _safe_int(row.oddsWeight, 0));
+      if (1 <= lip && lip <= 6) {
+        lip_weights.push([lip, weight]);
+      }
+    }
+    _XHZW_CONFIG_CACHE = [reward_rows, lip_integral, lip_weights, cfg];
+  }
+  return _XHZW_CONFIG_CACHE;
+}
+
+function _default_xhzw_state() {
+  const [reward_rows, , , cfg] = _load_xhzw_configs();
+  const now = nowTs();
+  return {
+    Integral: 0,
+    PerIntegral: 0,
+    TurnCount: 0,
+    LipNum: 0,
+    AlterCount: 0,
+    TotalAlterCount: 0,
+    MaxFreeRefreshNum: _safe_int(cfg.maxFreeRefreshNum, 5),
+    LastRefreshTime: now,
+    IfOpenRefresh: 1,
+    RewardRefreshCount: 0,
+    XhzwRewardInfo: reward_rows.map(row => ({
+      RewardId: _safe_int(row.ID, 0),
+      RewardResource: String(row.rewardResource ?? ""),
+      RewardStatus: 3,
+    })),
+  };
+}
+
+function _sync_xhzw_state(state) {
+  const [reward_rows, lip_integral, , ] = _load_xhzw_configs();
+  const existing = state.XhzwRewardInfo || [];
+  const by_id = {};
+  for (const entry of existing) {
+    if (entry && typeof entry === "object") {
+      by_id[_safe_int(entry.RewardId, 0)] = entry;
+    }
+  }
+  const integral = _safe_int(state.Integral, 0);
+  const synced = [];
+  for (const row of reward_rows) {
+    const reward_id = _safe_int(row.ID, 0);
+    const previous = by_id[reward_id] || {};
+    let status = _safe_int(previous.RewardStatus, 3);
+    if (status === 0) status = 3;
+    if (status === 3 && integral >= _safe_int(row.needIntegral, 0)) {
+      status = 1;
+    }
+    synced.push({
+      RewardId: _safe_int(row.ID, 0),
+      RewardResource: String(row.rewardResource ?? ""),
+      RewardStatus: status,
+    });
+  }
+  state.XhzwRewardInfo = synced;
+  state.MaxFreeRefreshNum = Math.max(5, _safe_int(state.MaxFreeRefreshNum, 5));
+}
+
+function _weighted_xhzw_lip(weights) {
+  const valid = weights.filter(([lip, weight]) => 1 <= lip && lip <= 6 && weight > 0);
+  if (valid.length === 0) {
+    return Math.floor(Math.random() * 6) + 1;
+  }
+  const total = valid.reduce((sum, [, w]) => sum + w, 0);
+  let target = Math.floor(Math.random() * total) + 1;
+  for (const [lip, weight] of valid) {
+    target -= weight;
+    if (target <= 0) return lip;
+  }
+  return valid[valid.length - 1][0];
+}
+
+export function _handle_xhzw(conn, player_id, key, data, ctx) {
+  const state = load_feature_state(conn, player_id, "xhzw", _default_xhzw_state);
+  _sync_xhzw_state(state);
+  const [, lip_integral, lip_weights] = _load_xhzw_configs();
+
+  if (key === "xhzw.getxhzwinfo") {
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok(JSON.parse(JSON.stringify(state)));
+  }
+
+  if (key === "xhzw.xhzwturn") {
+    const lip = _weighted_xhzw_lip(lip_weights);
+    state.TurnCount = _safe_int(state.TurnCount, 0) + 1;
+    state.LipNum = lip;
+    state.PerIntegral = lip_integral[lip] ?? 0;
+    state.AlterCount = 0;
+    state.LastRefreshTime = nowTs();
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok(JSON.parse(JSON.stringify(state)));
+  }
+
+  if (key === "xhzw.xhzwalterluck") {
+    const alter_type = _safe_int(_arg(data, 0), 1);
+    let av = null;
+    if (alter_type === 3 && !temp_unlimited_config.is_unlimited()) {
+      const [paid, av_spend] = spend_currency(conn, player_id, "diamond", 20);
+      if (!paid) return err("Không đủ Kim Cương");
+      av = av_spend;
+    }
+    const old_lip = _safe_int(state.LipNum, 1);
+    const increment = Math.random() < 0.66 ? 1 : 2;
+    const new_lip = Math.min(6, Math.max(1, old_lip) + increment);
+    state.AlterCount = _safe_int(state.AlterCount, 0) + 1;
+    state.TotalAlterCount = _safe_int(state.TotalAlterCount, 0) + 1;
+    state.LipNum = new_lip;
+    state.PerIntegral = lip_integral[new_lip] ?? 0;
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok(
+      {
+        Integral: state.Integral,
+        PerIntegral: state.PerIntegral,
+        AlterCount: state.AlterCount,
+        TotalAlterCount: state.TotalAlterCount,
+        LipNum: state.LipNum,
+      },
+      av
+    );
+  }
+
+  if (key === "xhzw.xhzwalterlucklock") {
+    const gained = lip_integral[_safe_int(state.LipNum, 0)] ?? Math.max(1, _safe_int(state.PerIntegral, 1));
+    state.Integral = _safe_int(state.Integral, 0) + gained;
+    state.PerIntegral = 0;
+    state.LipNum = 0;
+    state.AlterCount = 0;
+    state.LastRefreshTime = nowTs();
+    _sync_xhzw_state(state);
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok({ ...JSON.parse(JSON.stringify(state)), BaseGetGameResourceList: [] });
+  }
+
+  if (key === "xhzw.refreshxhzwrewardlist") {
+    const refresh_type = _safe_int(_arg(data, 0), 1);
+    let av = null;
+    if (refresh_type === 3 && !temp_unlimited_config.is_unlimited()) {
+      const [paid, av_spend] = spend_currency(conn, player_id, "diamond", 100);
+      if (!paid) return err("Không đủ Kim Cương");
+      av = av_spend;
+    }
+    state.RewardRefreshCount = _safe_int(state.RewardRefreshCount, 0) + 1;
+    const rewards = state.XhzwRewardInfo || [];
+    const all_claimed = rewards.length === 10 && rewards.every(
+      e => e && typeof e === "object" && _safe_int(e.RewardStatus, 0) === 2
+    );
+    if (all_claimed) {
+      state.Integral = 0;
+      for (const entry of rewards) {
+        entry.RewardStatus = 3;
+      }
+    } else {
+      _sync_xhzw_state(state);
+    }
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok(
+      {
+        XhzwRewardInfo: JSON.parse(JSON.stringify(state.XhzwRewardInfo)),
+        RewardRefreshCount: state.RewardRefreshCount,
+        Integral: state.Integral,
+      },
+      av
+    );
+  }
+
+  if (key === "xhzw.receiverewardforonekey") {
+    _sync_xhzw_state(state);
+    const reward_groups = [];
+    for (const entry of state.XhzwRewardInfo || []) {
+      if (_safe_int(entry.RewardStatus, 0) === 1) {
+        const resource = apk_config_engine.parse_resource_str(entry.RewardResource);
+        if (resource) reward_groups.push(resource);
+        entry.RewardStatus = 2;
+      }
+    }
+    let av = null;
+    if (reward_groups.length > 0) {
+      av = grant_reward_list(conn, player_id, reward_groups, ctx);
+    }
+    save_feature_state(conn, player_id, "xhzw", state);
+    return ok(
+      {
+        XhzwRewardInfo: JSON.parse(JSON.stringify(state.XhzwRewardInfo)),
+        Integral: state.Integral,
+        BaseGetGameResourceList: reward_groups,
+      },
+      av
+    );
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Hero Reborn / RebirthLayer (reborninfo.*)
+// ---------------------------------------------------------------------------
+
+function _default_reborn_state() {
+  return { heroes: {} };
+}
+
+function _hero_model_cfg_for_hero(conn, player_id, hero_id) {
+  try {
+    const row = conn
+      .execute("SELECT hero_model_id FROM player_heroes WHERE player_id = ? AND id = ?", [player_id, hero_id])
+      .fetchone();
+    const mid = _safe_int(row?.hero_model_id ?? row?.[0], 0);
+    return mid > 0 ? HERO_MODELS[mid] || HERO_MODELS[String(mid)] || null : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function _base_reborn_id_for_hero(conn, player_id, hero_id) {
+  const hm = _hero_model_cfg_for_hero(conn, player_id, hero_id);
+  return resolveHeroRebornClassId(hm) * 1000;
+}
+
+function _get_hero_reborn(conn, player_id, state, hero_id) {
+  const heroes = state.heroes || (state.heroes = {});
+  const key = String(hero_id);
+  const hm = _hero_model_cfg_for_hero(conn, player_id, hero_id);
+  const baseId = resolveHeroRebornClassId(hm) * 1000;
+  if (!heroes[key]) {
+    heroes[key] = {
+      HeroId: hero_id,
+      RebornId: baseId,
+      RebornStepInfo: Array.from({ length: 4 }, (_, i) => ({ Num: i + 1, Status: 0 })),
+    };
+  } else {
+    const curId = _safe_int(heroes[key].RebornId, 0);
+    const normId = normalizeHeroRebornId(hm, curId);
+    if (normId !== curId) {
+      heroes[key].RebornId = normId;
+    }
+    if (!Array.isArray(heroes[key].RebornStepInfo) || heroes[key].RebornStepInfo.length !== 4) {
+      const prev = Array.isArray(heroes[key].RebornStepInfo) ? heroes[key].RebornStepInfo : [];
+      heroes[key].RebornStepInfo = Array.from({ length: 4 }, (_, i) => {
+        const found = prev.find((s) => _safe_int(s?.Num) === i + 1);
+        return { Num: i + 1, Status: _safe_int(found?.Status, 0) ? 1 : 0 };
+      });
+    }
+  }
+  return heroes[key];
+}
+
+function _reborn_recalc_avatar(conn, player_id, ctx) {
+  if (ctx && typeof ctx.recalc_player_slots === "function") {
+    const [slots, total_fap] = ctx.recalc_player_slots(conn, player_id);
+    return { SlotInfo: slots, FAP: total_fap };
+  }
+  return {};
+}
+
+export function _handle_reborninfo(conn, player_id, key, data, ctx) {
+  const state = load_feature_state(conn, player_id, "reborn", _default_reborn_state);
+  const hero_id = _arg(data, 0, "");
+  const hero_reborn = _get_hero_reborn(conn, player_id, state, hero_id);
+
+  if (key === "reborninfo.activate") {
+    const slot_id = _safe_int(_arg(data, 1), 1);
+    let found = false;
+    for (const step of hero_reborn.RebornStepInfo) {
+      if (_safe_int(step.Num) === slot_id) {
+        step.Status = 1;
+        found = true;
+        break;
+      }
+    }
+    if (!found && slot_id >= 1 && slot_id <= 4) {
+      hero_reborn.RebornStepInfo.push({ Num: slot_id, Status: 1 });
+    }
+    save_feature_state(conn, player_id, "reborn", state);
+    const av = _reborn_recalc_avatar(conn, player_id, ctx);
+    return ok(JSON.parse(JSON.stringify(hero_reborn)), av);
+  }
+
+  if (key === "reborninfo.composeandactivateforonekey") {
+    for (const step of hero_reborn.RebornStepInfo) {
+      step.Status = 1;
+    }
+    save_feature_state(conn, player_id, "reborn", state);
+    const av = _reborn_recalc_avatar(conn, player_id, ctx);
+    return ok(JSON.parse(JSON.stringify(hero_reborn)), av);
+  }
+
+  if (key === "reborninfo.reborn") {
+    const baseId = _base_reborn_id_for_hero(conn, player_id, hero_id);
+    const curId = _safe_int(hero_reborn.RebornId, baseId);
+    const nextId = (curId < 1000 ? baseId : curId) + 1;
+    let canAdvance = true;
+    try {
+      const rbModels = apk_config_engine._load_items("RebornLvModel.json");
+      if (rbModels && typeof rbModels === "object" && Object.keys(rbModels).length > 0) {
+        canAdvance = Boolean(rbModels[String(nextId)] || rbModels[nextId]);
+      }
+    } catch (_) {}
+
+    if (canAdvance) {
+      hero_reborn.RebornId = nextId;
+      for (const step of hero_reborn.RebornStepInfo) {
+        step.Status = 0;
+      }
+      const idList = _arg(data, 1, []);
+      if (Array.isArray(idList) && idList.length > 0) {
+        const deployedRows = conn
+          .execute("SELECT hero_id FROM player_slots WHERE player_id = ?", [player_id])
+          .fetchall();
+        const protectedIds = new Set([String(hero_id)]);
+        for (const dr of deployedRows) {
+          const dhid = dr.hero_id !== undefined ? dr.hero_id : dr[0];
+          if (dhid) protectedIds.add(String(dhid));
+        }
+        for (const consumedId of idList) {
+          const cid = String(consumedId || "").trim();
+          if (cid && !protectedIds.has(cid)) {
+            conn.execute("DELETE FROM player_heroes WHERE player_id = ? AND id = ?", [player_id, cid]);
+          }
+        }
+      }
+    }
+    save_feature_state(conn, player_id, "reborn", state);
+    const av = _reborn_recalc_avatar(conn, player_id, ctx);
+    return ok(JSON.parse(JSON.stringify(hero_reborn)), av);
+  }
+
+  if (key === "reborninfo.rebornmax") {
+    const baseId = _base_reborn_id_for_hero(conn, player_id, hero_id);
+    let curId = _safe_int(hero_reborn.RebornId, baseId);
+    if (curId < 1000) curId = baseId;
+
+    const rbModels = apk_config_engine._load_items("RebornLvModel.json") || {};
+    const rbSlots = apk_config_engine._load_items("RebornSlotRelation.json") || {};
+
+    const heroRow = conn
+      .execute("SELECT lv, hero_model_id FROM player_heroes WHERE player_id = ? AND id = ?", [player_id, hero_id])
+      .fetchone();
+    const heroLv = _safe_int(heroRow?.lv ?? heroRow?.[0], 1);
+    const heroMid = _safe_int(heroRow?.hero_model_id ?? heroRow?.[1], 0);
+    const hm = heroMid > 0 ? HERO_MODELS[heroMid] : null;
+    const isMainHero = _safe_int(hm?.specialType, 0) === 255;
+    const unlimited = temp_unlimited_config.is_unlimited();
+
+    const pRow = conn.execute("SELECT gold FROM players WHERE player_id = ?", [player_id]).fetchone();
+    let gold = Math.max(0, Number(pRow?.gold ?? pRow?.[0] ?? 0));
+
+    const propCounts = new Map();
+    const rebornGoodsCounts = new Map();
+    if (!unlimited) {
+      for (const gr of conn
+        .execute(
+          "SELECT category, goods_model_id, SUM(num) AS total_num FROM player_goods WHERE player_id = ? AND category IN ('props', 'reborn_goods') GROUP BY category, goods_model_id",
+          [player_id]
+        )
+        .fetchall()) {
+        const cat = String(gr.category ?? gr[0] ?? "");
+        const mid = _safe_int(gr.goods_model_id ?? gr[1], 0);
+        const total = Math.max(0, Number(gr.total_num ?? gr[2] ?? 0));
+        if (mid <= 0) continue;
+        if (cat === "reborn_goods") {
+          rebornGoodsCounts.set(mid, (rebornGoodsCounts.get(mid) || 0) + total);
+        } else {
+          propCounts.set(mid, (propCounts.get(mid) || 0) + total);
+        }
+      }
+    }
+
+    // Collect protected hero IDs (deployed slots + mate slots + self)
+    const protectedHeroes = new Set([String(hero_id)]);
+    for (const dr of conn.execute("SELECT hero_id FROM player_slots WHERE player_id = ?", [player_id]).fetchall()) {
+      const dhid = dr.hero_id !== undefined ? dr.hero_id : dr[0];
+      if (dhid) protectedHeroes.add(String(dhid));
+    }
+    const mateRow = conn
+      .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'mate_slots'", [player_id])
+      .fetchone();
+    const mateJson = mateRow?.data_json ?? mateRow?.[0];
+    if (mateJson) {
+      try {
+        const mateObj = JSON.parse(mateJson);
+        for (const mv of Object.values(mateObj || {})) {
+          const mhid = mv?.HeroId ?? mv?.hero_id;
+          if (mhid) protectedHeroes.add(String(mhid));
+        }
+      } catch (_) {}
+    }
+
+    // Collect clean duplicate hero cards (matches Lua checkHeroIsClean)
+    const cleanDupHeroes = [];
+    if (!isMainHero && heroMid > 0) {
+      const wfState = load_feature_state(conn, player_id, "v600_warfare", () => ({ Heroes: {} }));
+      const dmState = load_feature_state(conn, player_id, "v600_demon", () => ({ Heroes: {} }));
+      const wfHeroes = (wfState && typeof wfState.Heroes === "object" && wfState.Heroes) || {};
+      const dmHeroes = (dmState && typeof dmState.Heroes === "object" && dmState.Heroes) || {};
+      const rbHeroes = (state && typeof state.heroes === "object" && state.heroes) || {};
+      for (const hr of conn
+        .execute(
+          "SELECT id, lv, step, lianti_lv, warfare_color_lv FROM player_heroes WHERE player_id = ? AND hero_model_id = ? AND id != ?",
+          [player_id, heroMid, hero_id]
+        )
+        .fetchall()) {
+        const rid = String(hr.id ?? hr[0] ?? "");
+        if (!rid || protectedHeroes.has(rid)) continue;
+        const rLv = _safe_int(hr.lv ?? hr[1], 1);
+        const rStep = _safe_int(hr.step ?? hr[2], 0);
+        const rLianti = _safe_int(hr.lianti_lv ?? hr[3], 0);
+        const rWfColor = _safe_int(hr.warfare_color_lv ?? hr[4], 0);
+        const rWfLv = _safe_int(wfHeroes[rid]?.WarfareLv, 0);
+        const rDemon = _safe_int(dmHeroes[rid]?.DemonLv, 0);
+        const rRebornRaw = _safe_int(rbHeroes[rid]?.RebornId, 0);
+        const rRebornProg = rRebornRaw >= 1000 ? (rRebornRaw % 1000) : rRebornRaw;
+        if (rLv <= 1 && rStep === 0 && rLianti === 0 && rWfColor === 0 && rWfLv === 0 && rDemon === 0 && rRebornProg === 0) {
+          cleanDupHeroes.push(rid);
+        }
+      }
+    }
+
+    const getSlotListForId = (rbId) => {
+      const raw = rbSlots[String(rbId)] || rbSlots[rbId];
+      if (!raw) return [];
+      return Array.isArray(raw) ? raw : Object.values(raw);
+    };
+
+    let dupCursor = 0;
+    let totalSpentGold = 0;
+    const spentProps = new Map();
+    const spentRebornGoods = new Map();
+    const consumedHeroIds = [];
+    let stepsDone = 0;
+    let activatedSlots = 0;
+    let stopReason = "max";
+    let needLv = 0;
+
+    // Normalize current step statuses
+    const curSteps = Array.from({ length: 4 }, (_, i) => {
+      const found = (hero_reborn.RebornStepInfo || []).find((s) => _safe_int(s?.Num) === i + 1);
+      return { Num: i + 1, Status: _safe_int(found?.Status, 0) ? 1 : 0 };
+    });
+
+    for (let guard = 0; guard < 120; guard++) {
+      const nextId = curId + 1;
+      const curCfg = rbModels[String(curId)] || rbModels[curId];
+      const nextCfg = rbModels[String(nextId)] || rbModels[nextId];
+      if (!curCfg || !nextCfg) {
+        stopReason = "max";
+        break;
+      }
+
+      const reqLv = Math.max(0, _safe_int(curCfg.needLv, 0));
+      if (heroLv < reqLv) {
+        stopReason = "need_lv";
+        needLv = reqLv;
+        break;
+      }
+
+      // 1) Required reborn_goods for any unactivated doll slots on curId
+      const reqRebornGoods = new Map();
+      const slotsCfg = getSlotListForId(curId);
+      for (const st of curSteps) {
+        if (st.Status === 1) continue;
+        const sc = slotsCfg.find((x) => _safe_int(x?.num) === st.Num);
+        const useMid = _safe_int(sc?.useModelID, 0);
+        if (useMid > 0) {
+          reqRebornGoods.set(useMid, (reqRebornGoods.get(useMid) || 0) + 1);
+        }
+      }
+
+      // 2) Required Gold + props from curCfg.useStr
+      let stepGold = 0;
+      const reqProps = new Map();
+      const useStr = String(curCfg.useStr || "");
+      for (const part of useStr.split("||")) {
+        const segs = part.split(",").map((s) => s.trim());
+        if (segs.length < 3) continue;
+        const rtype = _safe_int(segs[0], 0);
+        const rmid = _safe_int(segs[1], 0);
+        const amt = Math.max(0, _safe_int(segs[2], 0));
+        if (amt <= 0) continue;
+        if (rtype === 1112) {
+          stepGold += amt;
+        } else if (rmid > 0) {
+          reqProps.set(rmid, (reqProps.get(rmid) || 0) + amt);
+        }
+      }
+
+      // 3) Required clean duplicate heroes (ignored for main hero)
+      const reqDups = isMainHero ? 0 : Math.max(0, _safe_int(curCfg.useSameHeroNum, 0));
+
+      // Validate atomically before committing
+      if (!unlimited && gold < stepGold) {
+        stopReason = "no_gold";
+        break;
+      }
+      let okGoods = true;
+      if (!unlimited) {
+        for (const [mid, amt] of reqRebornGoods.entries()) {
+          if ((rebornGoodsCounts.get(mid) || 0) < amt) {
+            okGoods = false;
+            break;
+          }
+        }
+      }
+      if (!okGoods) {
+        stopReason = "no_reborn_goods";
+        break;
+      }
+      let okProps = true;
+      if (!unlimited) {
+        for (const [mid, amt] of reqProps.entries()) {
+          if ((propCounts.get(mid) || 0) < amt) {
+            okProps = false;
+            break;
+          }
+        }
+      }
+      if (!okProps) {
+        stopReason = "no_material";
+        break;
+      }
+      if (cleanDupHeroes.length - dupCursor < reqDups) {
+        stopReason = "no_same_hero";
+        break;
+      }
+
+      // Commit step in memory
+      if (!unlimited) {
+        gold = Math.max(0, gold - stepGold);
+        totalSpentGold += stepGold;
+        for (const [mid, amt] of reqRebornGoods.entries()) {
+          rebornGoodsCounts.set(mid, Math.max(0, (rebornGoodsCounts.get(mid) || 0) - amt));
+          spentRebornGoods.set(mid, (spentRebornGoods.get(mid) || 0) + amt);
+        }
+        for (const [mid, amt] of reqProps.entries()) {
+          propCounts.set(mid, Math.max(0, (propCounts.get(mid) || 0) - amt));
+          spentProps.set(mid, (spentProps.get(mid) || 0) + amt);
+        }
+      }
+      for (let d = 0; d < reqDups; d++) {
+        consumedHeroIds.push(cleanDupHeroes[dupCursor++]);
+      }
+
+      curId = nextId;
+      for (const st of curSteps) {
+        st.Status = 0;
+      }
+      stepsDone++;
+    }
+
+    // Also activate any affordable unactivated doll slots on the final tier
+    const finalSlotsCfg = getSlotListForId(curId);
+    for (const st of curSteps) {
+      if (st.Status === 1) continue;
+      const sc = finalSlotsCfg.find((x) => _safe_int(x?.num) === st.Num);
+      const useMid = _safe_int(sc?.useModelID, 0);
+      if (unlimited || useMid <= 0 || (rebornGoodsCounts.get(useMid) || 0) >= 1) {
+        if (!unlimited && useMid > 0) {
+          rebornGoodsCounts.set(useMid, Math.max(0, (rebornGoodsCounts.get(useMid) || 0) - 1));
+          spentRebornGoods.set(useMid, (spentRebornGoods.get(useMid) || 0) + 1);
+        }
+        st.Status = 1;
+        activatedSlots++;
+      }
+    }
+
+    if (stepsDone === 0 && activatedSlots === 0) {
+      return ok({
+        ...JSON.parse(JSON.stringify(hero_reborn)),
+        StepsDone: 0,
+        ActivatedSlots: 0,
+        ConsumedHeroIds: [],
+        Reason: stopReason,
+        NeedLv: needLv,
+      });
+    }
+
+    hero_reborn.RebornId = curId;
+    hero_reborn.RebornStepInfo = curSteps;
+    save_feature_state(conn, player_id, "reborn", state);
+
+    const av = {};
+    if (!unlimited && totalSpentGold > 0) {
+      const [goldOk, newGold] = spend_currency(conn, player_id, "gold", totalSpentGold);
+      if (goldOk && newGold !== undefined) {
+        av.Gold = newGold;
+      }
+    }
+    if (!unlimited) {
+      for (const [mid, amt] of spentProps.entries()) {
+        const [, gAv] = spend_goods(conn, player_id, mid, amt, ctx, 1605);
+        if (gAv?.GoodsInfo) {
+          av.GoodsInfo = { ...(av.GoodsInfo || {}), ...gAv.GoodsInfo };
+        }
+      }
+      for (const [mid, amt] of spentRebornGoods.entries()) {
+        const [, gAv] = spend_goods(conn, player_id, mid, amt, ctx, 2701);
+        if (gAv?.RebornGoodsList) {
+          av.RebornGoodsList = { ...(av.RebornGoodsList || {}), ...gAv.RebornGoodsList };
+        }
+      }
+    }
+    for (const cid of consumedHeroIds) {
+      conn.execute("DELETE FROM player_heroes WHERE player_id = ? AND id = ?", [player_id, cid]);
+    }
+
+    const slotAv = _reborn_recalc_avatar(conn, player_id, ctx);
+    Object.assign(av, slotAv);
+
+    return ok(
+      {
+        ...JSON.parse(JSON.stringify(hero_reborn)),
+        StepsDone: stepsDone,
+        ActivatedSlots: activatedSlots,
+        ConsumedHeroIds: consumedHeroIds,
+        Reason: stopReason,
+        NeedLv: needLv,
+      },
+      av
+    );
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Guild & TeamBattle (guild.*, guildreward.*, teambattleinfo.*)
+// ---------------------------------------------------------------------------
+
+function _default_guild_state() {
+  return {
+    JoinedGuildId: null,
+    AppliedIds: [],
+    ClaimedRewards: [],
+  };
+}
+
+function _guild_list_from_mock(applied_ids) {
+  const raw = JSON.parse(JSON.stringify(MOCK_GUILD));
+  let guilds = [];
+  if (Array.isArray(raw)) {
+    guilds = raw.filter(g => g && typeof g === "object");
+  } else if (raw && typeof raw === "object") {
+    if (Array.isArray(raw.GuildList)) {
+      guilds = raw.GuildList.filter(g => g && typeof g === "object");
+    } else if (Array.isArray(raw.GuildInfo)) {
+      guilds = raw.GuildInfo.filter(g => g && typeof g === "object");
+    } else if (raw.GuildInfo && typeof raw.GuildInfo === "object") {
+      guilds = [raw.GuildInfo];
+    } else {
+      guilds = [raw];
+    }
+  }
+  if (guilds.length === 0) {
+    guilds = [{
+      Id: 1,
+      GuildId: 1,
+      Name: "Khuyển Dạ Xoa",
+      Lv: 5,
+      MemberCount: 12,
+      MaxMemberCount: 30,
+      LeaderName: "InuYasha",
+      Notice: "Chào mừng gia nhập bang hội!",
+      FAP: 500000,
+    }];
+  }
+  const applied_set = new Set(applied_ids.map(x => String(x)));
+  for (let idx = 0; idx < guilds.length; idx++) {
+    const g = guilds[idx];
+    const gid = g.Id ?? g.GuildId ?? (idx + 1);
+    g.Id = gid;
+    g.GuildId = gid;
+    g.IsApply = applied_set.has(String(gid)) ? 1 : 0;
+  }
+  return guilds;
+}
+
+function _shared_guild_list(conn, serverId, appliedIds) {
+  const reg = mp.loadGuildRegistry(conn, serverId);
+  const appliedSet = new Set((appliedIds || []).map((x) => String(x)));
+  const list = Object.values(reg.guilds || {}).map((g, idx) => {
+    const gid = String(g.Id ?? g.GuildId ?? `guild-${idx + 1}`);
+    const members = Array.isArray(g.Members) ? g.Members : [];
+    const memberCount = Math.max(1, members.length || _safe_int(g.MemberCount, 1));
+    const fundTotal = _safe_int(g.GuildFundTotal ?? g.Fund, 10000);
+    const fundWeek = _safe_int(g.GuildFundWeek ?? g.Fund, Math.floor(fundTotal / 2));
+    return {
+      ...g,
+      Id: gid,
+      GuildId: gid,
+      Name: String(g.Name || `Bang ${idx + 1}`),
+      GuildName: String(g.Name || `Bang ${idx + 1}`),
+      Lv: Math.max(1, _safe_int(g.Lv, 1)),
+      MemberCount: memberCount,
+      MaxMemberCount: _safe_int(g.MaxMemberCount, 30),
+      LeaderName: String(g.LeaderName || "Bang Chủ"),
+      Notice: String(g.Notice || "Chào mừng gia nhập bang hội!"),
+      Declaration: String(g.Declaration || "Đoàn kết là sức mạnh!"),
+      IsApply: appliedSet.has(gid) ? 1 : 0,
+      IsAutoApply: _safe_int(g.IsAutoApply ?? g.AutoApply, 1),
+      FapLimit: _safe_int(g.FapLimit, 0),
+      FAP: _safe_int(g.FAP, 100000),
+      Fund: fundTotal,
+      GuildFundTotal: fundTotal,
+      GuildFundWeek: fundWeek,
+      Rank: idx + 1,
+      RandNum: idx + 1,
+    };
+  });
+  list.sort((a, b) => _safe_int(b.Lv, 1) - _safe_int(a.Lv, 1) || _safe_int(b.Fund, 0) - _safe_int(a.Fund, 0));
+  list.forEach((g, i) => { g.Rank = i + 1; g.RandNum = i + 1; });
+  return { reg, list };
+}
+
+export function _handle_guild(conn, player_id, key, data, ctx) {
+  const state = load_feature_state(conn, player_id, "guild", _default_guild_state);
+  const sid = mp.getPlayerServerId(conn, player_id);
+  const { reg, list: guilds } = _shared_guild_list(conn, sid, state.AppliedIds || []);
+  const joinedGid = reg.memberToGuild[String(player_id)] || state.JoinedGuildId || null;
+
+  const pidStr = String(player_id);
+  const appliedSet = new Set((state.AppliedIds || []).map(String));
+  for (const g of Object.values(reg.guilds || {})) {
+    if (Array.isArray(g?.ApplyList) && g.ApplyList.some((a) => String(a?.PlayerId || a?.Id) === pidStr)) {
+      appliedSet.add(String(g.Id || g.GuildId || ""));
+    }
+  }
+  const appliedGuildList = guilds.filter((g) => appliedSet.has(String(g.Id || g.GuildId || "")));
+
+  if (key === "guild.getapplyguildinfo" || key === "guild.getapplyguildinfofornotfull") {
+    if (joinedGid && reg.guilds[String(joinedGid)]) {
+      return err("Bạn đã gia nhập Công Hội", { GuildId: String(joinedGid), IsHaveGuild: 1 }, -3404);
+    }
+    let filtered = guilds;
+    if (key === "guild.getapplyguildinfofornotfull") {
+      filtered = guilds.filter(g =>
+        _safe_int(g.MemberCount, 1) < _safe_int(g.MaxMemberCount, 30)
+      );
+      if (filtered.length === 0) filtered = guilds;
+    }
+    return ok({
+      GuildListInfo: filtered,
+      ApplyGuildListInfo: appliedGuildList,
+      TotalPage: 1,
+      GuildInfo: filtered,
+      IsHaveGuild: 0,
+    });
+  }
+
+  if (key === "guild.guildquery") {
+    const query_name = String(_arg(data, 0, "") || "").trim().toLowerCase();
+    let matched = guilds;
+    if (query_name) {
+      matched = guilds.filter(g =>
+        String(g.Name ?? g.GuildName ?? "").toLowerCase().includes(query_name)
+      );
+    }
+    return ok({
+      GuildListInfo: matched,
+      ApplyGuildListInfo: appliedGuildList,
+      TotalPage: 1,
+      GuildInfo: matched,
+      IsHaveGuild: joinedGid ? 1 : 0,
+    });
+  }
+
+  if (key === "guild.getguildranklistforweek") {
+    return ok({ GuildRankInfoForWeek: guilds, TotalPage: 1, GuildRankList: guilds });
+  }
+
+  if (key === "guild.guildapply") {
+    if (joinedGid && reg.guilds[String(joinedGid)]) {
+      const existing = reg.guilds[String(joinedGid)];
+      return ok(
+        { GuildInfo: existing, GuildId: String(existing.Id), IsApply: 1 },
+        { GuildId: String(existing.Id), GuildName: String(existing.Name || ""), IsEnterGuild: 1 },
+      );
+    }
+    let guild_id = _arg(data, 0);
+    if ((guild_id === undefined || guild_id === null || guild_id === "") && guilds.length > 0) {
+      guild_id = guilds[0].Id;
+    }
+    const gidStr = String(guild_id || "");
+    const targetGuild = reg.guilds[gidStr] || Object.values(reg.guilds)[0];
+    if (!targetGuild) return err("Công Hội không tồn tại");
+
+    const pCard = mp.toSocialPlayerCard(conn, player_id) || {
+      PlayerId: pidStr,
+      Name: `Player_${pidStr}`,
+      Lv: 1,
+      FAP: 1000,
+      HeadImageId: 12010004,
+    };
+    const fapLimit = _safe_int(targetGuild.FapLimit ?? targetGuild.FAPLimit, 0);
+    if (fapLimit > 0 && _safe_int(pCard.FAP, 0) < fapLimit) {
+      return err(`Lực chiến chưa đủ (cần ${fapLimit})`);
+    }
+    if (!Array.isArray(targetGuild.Members)) targetGuild.Members = [];
+    if (!Array.isArray(targetGuild.ApplyList)) targetGuild.ApplyList = [];
+    const maxMembers = Math.max(20, _safe_int(targetGuild.MaxMemberCount, 19 + Math.max(1, _safe_int(targetGuild.Lv, 1))));
+    if (targetGuild.Members.length >= maxMembers) {
+      return err("Công Hội đã đủ thành viên");
+    }
+
+    const applied = state.AppliedIds || (state.AppliedIds = []);
+    if (_safe_int(targetGuild.IsAutoApply ?? targetGuild.AutoApply, 1) === 1) {
+      if (!targetGuild.Members.some((m) => String(m.PlayerId || m.Id) === pidStr)) {
+        targetGuild.Members.push({
+          Id: pidStr,
+          PlayerId: pidStr,
+          Name: pCard.Name,
+          Lv: pCard.Lv,
+          FAP: pCard.FAP,
+          HeadImageId: pCard.HeadImageId,
+          Post: 4,
+          PostId: 34001004,
+          Contribution: 0,
+          FundTotal: 0,
+          JoinTime: nowTs(),
+        });
+      }
+      targetGuild.MemberCount = Math.max(1, targetGuild.Members.length);
+      for (const g of Object.values(reg.guilds || {})) {
+        if (Array.isArray(g?.ApplyList)) {
+          g.ApplyList = g.ApplyList.filter((a) => String(a?.PlayerId || a?.Id) !== pidStr);
+        }
+      }
+      reg.memberToGuild[pidStr] = String(targetGuild.Id);
+      state.JoinedGuildId = String(targetGuild.Id);
+      state.AppliedIds = [];
+      mp.saveGuildRegistry(conn, sid, reg);
+      save_feature_state(conn, player_id, "guild", state);
+      try {
+        const gSt = load_feature_state(conn, player_id, "guild_state", () => ({}));
+        gSt.joined = true;
+        gSt.guild = targetGuild;
+        save_feature_state(conn, player_id, "guild_state", gSt);
+      } catch {
+        // ignore
+      }
+      return ok(
+        {
+          GuildInfo: targetGuild,
+          GuildId: String(targetGuild.Id),
+          IsApply: 1,
+          AppliedIds: [],
+        },
+        {
+          GuildId: String(targetGuild.Id),
+          GuildName: String(targetGuild.Name || ""),
+          IsEnterGuild: 1,
+        },
+      );
+    }
+
+    if (gidStr && !applied.some(x => String(x) === gidStr)) {
+      applied.push(gidStr);
+    }
+    if (!targetGuild.ApplyList.some((a) => String(a.PlayerId || a.Id) === pidStr)) {
+      targetGuild.ApplyList.unshift({
+        Id: pidStr,
+        PlayerId: pidStr,
+        Name: pCard.Name,
+        Lv: pCard.Lv,
+        FAP: pCard.FAP,
+        HeadImageId: pCard.HeadImageId,
+        ApplyTime: nowTs(),
+      });
+    }
+    mp.saveGuildRegistry(conn, sid, reg);
+    save_feature_state(conn, player_id, "guild", state);
+    const updatedAppliedSet = new Set(applied.map(String));
+    updatedAppliedSet.add(String(targetGuild.Id));
+    const nextAppliedGuildList = guilds.filter((g) => updatedAppliedSet.has(String(g.Id || g.GuildId || "")));
+    return ok({
+      GuildId: String(targetGuild.Id),
+      IsApply: 1,
+      AppliedIds: JSON.parse(JSON.stringify(applied)),
+      ApplyGuildListInfo: nextAppliedGuildList,
+    });
+  }
+
+  if (key === "guild.getguildinfo") {
+    const today = Math.floor(nowTs() / 86400);
+    const primary = (joinedGid && reg.guilds[String(joinedGid)]) || guilds[0] || {};
+    if (_safe_int(primary.BuildDay, -1) !== today) {
+      primary.BuildDay = today;
+      primary.BuildNum = 0;
+      primary.GuildBuildCount = 0;
+    }
+    const baseLv = Math.max(1, _safe_int(primary.Lv, 1));
+    const bMap = (primary.Buildings && typeof primary.Buildings === "object") ? primary.Buildings : {};
+    const guildBuildInfo = [34004000, 34005000, 34006000, 34007000, 34008000].map((bid) => ({
+      BuildingId: bid,
+      Lv: Math.max(1, _safe_int(bMap[bid] ?? bMap[String(bid)], bid === 34004000 ? baseLv : 1)),
+    }));
+    const members = (Array.isArray(primary.Members) ? primary.Members : []).map((m) => {
+      const live = mp.toSocialPlayerCard(conn, m.PlayerId);
+      const rawPost = _safe_int(m.PostId ?? m.Post, String(m.PlayerId) === String(primary.LeaderId) ? 1 : 4);
+      const postId = rawPost >= 34001001 && rawPost <= 34001004 ? rawPost : (34001000 + Math.max(1, Math.min(4, rawPost)));
+      const base = live
+        ? { ...m, Id: String(m.PlayerId), Name: live.Name, Lv: live.Lv, Vip: live.Vip, FAP: live.FAP, HeadImageId: live.HeadImageId, FashionModelId: live.FashionModelId, IsOnline: live.IsOnline, IsActive: Boolean(live.IsOnline) }
+        : { ...m, Id: String(m.PlayerId || m.Id || ""), IsActive: false };
+      return { ...base, PostId: postId, Post: postId - 34001000, FundTotal: _safe_int(m.FundTotal ?? m.Contribution, 0) };
+    });
+    const myMem = members.find((m) => String(m.PlayerId) === String(player_id));
+    const myPostId = myMem ? myMem.PostId : (String(primary.LeaderId) === String(player_id) ? 34001001 : 34001004);
+    const gState = load_feature_state(conn, player_id, "guild_state", () => ({ Contribution: 0, ShareId: "" }));
+    const canBuildToday = _safe_int(gState?.build_day, -1) === today ? 0 : 1;
+    const claimedBuildRewards =
+      _safe_int(gState?.build_reward_day, -1) === today && Array.isArray(gState?.build_rewards)
+        ? gState.build_rewards
+        : [];
+    const fundVal = _safe_int(primary.GuildFund ?? primary.Fund ?? primary.GuildFundTotal, 1000);
+    const normalizedPrimary = {
+      ...primary,
+      Id: String(primary.Id ?? primary.GuildId ?? "guild-default-s1"),
+      GuildId: String(primary.Id ?? primary.GuildId ?? "guild-default-s1"),
+      Lv: guildBuildInfo[0].Lv,
+      Fund: fundVal,
+      GuildFund: fundVal,
+      GuildFundTotal: Math.max(fundVal, _safe_int(primary.GuildFundTotal, fundVal)),
+      GuildFundWeek: _safe_int(primary.GuildFundWeek, Math.min(fundVal, 1000)),
+      MemberCount: Math.max(1, members.length || _safe_int(primary.MemberCount, 1)),
+      MaxMemberCount: Math.max(20, 19 + guildBuildInfo[0].Lv),
+      RandNum: Math.max(1, _safe_int(primary.RandNum ?? primary.Rank, 1)),
+      BuildNum: Math.max(0, _safe_int(primary.BuildNum, 0)),
+      GuildBuildCount: Math.max(0, _safe_int(primary.GuildBuildCount, 0)),
+    };
+    return ok({
+      GuildInfo: normalizedPrimary,
+      GuildBuildInfo: guildBuildInfo,
+      PlayerGuildInfo: {
+        GuildId: normalizedPrimary.Id,
+        Post: myPostId - 34001000,
+        PostId: myPostId,
+        FundTotal: _safe_int(myMem?.FundTotal ?? gState?.Contribution, 0),
+        IfCanShare: gState?.ShareId ? 0 : 1,
+        IfCanBuildTime: canBuildToday,
+        BuildReward: claimedBuildRewards,
+      },
+      GlobalGuildRedInfo: {
+        ApplyList: Array.isArray(primary.ApplyList) && primary.ApplyList.length > 0 ? 1 : 0,
+        BuildingLv: 0,
+        PostLack: 0,
+      },
+      GlobalGuildNewsInfo: [],
+      GuildMemberInfo: members,
+      MemberList: members,
+      GuildId: normalizedPrimary.Id,
+      IsHaveGuild: joinedGid ? 1 : 0,
+    });
+  }
+
+  if (key === "guildreward.rewars") {
+    return ok([]);
+  }
+
+  if (key === "teambattleinfo.getinviteinfo") {
+    return ok({ InviteInfo: [], TeamBattleInviteInfo: [] });
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 8. Friends, Friend Messages & Enemies (friend.*, friendmessage.*, enemy.*)
+// ---------------------------------------------------------------------------
+
+function _fixture_to_social_player(row) {
+  const hero_models = row.SlotHeroModelIdList || [12010001];
+  return {
+    PlayerId: String(row.PlayerId),
+    Name: row.Name || "Hảo hữu",
+    Lv: _safe_int(row.Lv, 30),
+    FAP: _safe_int(row.FAP, 40000),
+    HeadImageId: _safe_int(row.HeadImageId ?? _slot_entry_model_id(hero_models[0]), 12010001),
+    FashionModelId: _safe_int(row.FashionModelId, 0),
+    VIP: _safe_int(row.VIP, 0),
+    Vip: _safe_int(row.VIP, 0),
+    IsOnline: 1,
+    LastLoginTime: nowTs(),
+    IsSendSTA: 0,
+    IsGetSTA: 0,
+    IsReceiveSTA: 0,
+    CanSendSTA: true,
+    CanGetSTA: true,
+    GuildName: "Khuyển Dạ Xoa",
+  };
+}
+
+function _default_social_state() {
+  const fixtures = _normalize_fixtures();
+  const now = nowTs();
+  const friends = fixtures.slice(0, 2).map(_fixture_to_social_player);
+  const recommends = fixtures.slice(2, 6).map(_fixture_to_social_player);
+  const enemies = fixtures.length > 0 ? [_fixture_to_social_player(fixtures[fixtures.length - 1])] : [];
+
+  const messages = [];
+  if (fixtures.length > 2) {
+    const f_apply = _fixture_to_social_player(fixtures[2]);
+    messages.push({
+      Id: 1,
+      Type: 1,
+      SendPlayerId: f_apply.PlayerId,
+      SendPlayerName: f_apply.Name,
+      SendPlayerLv: f_apply.Lv,
+      SendPlayerFAP: f_apply.FAP,
+      HeadImageId: f_apply.HeadImageId,
+      FashionModelId: f_apply.FashionModelId,
+      Subject: "Lời mời kết bạn",
+      Content: "Xin chào, kết bạn cùng phiêu lưu nhé!",
+      SendTime: now - 600,
+    });
+  }
+  if (friends.length > 0) {
+    const f_msg = friends[0];
+    messages.push({
+      Id: 2,
+      Type: 2,
+      SendPlayerId: f_msg.PlayerId,
+      SendPlayerName: f_msg.Name,
+      SendPlayerLv: f_msg.Lv,
+      SendPlayerFAP: f_msg.FAP,
+      HeadImageId: f_msg.HeadImageId,
+      FashionModelId: f_msg.FashionModelId,
+      Subject: "Tin nhắn hảo hữu",
+      Content: "Hôm nay đi phụ bản cùng mình không?",
+      SendTime: now - 300,
+    });
+  }
+
+  const sta_messages = friends.map((f, idx) => ({
+    Id: 100 + idx,
+    PlayerId: f.PlayerId,
+    Name: f.Name,
+    PlayerName: f.Name,
+    Lv: f.Lv,
+    FAP: f.FAP,
+    HeadImageId: f.HeadImageId,
+    FashionModelId: f.FashionModelId,
+    SendTime: now - 120 * (idx + 1),
+    STA: 2,
+    IsGet: 0,
+  }));
+
+  return {
+    friends,
+    recommends,
+    messages,
+    sta_messages,
+    enemies,
+    applied: [],
+    sent_messages: [],
+    next_msg_id: 10,
+  };
+}
+
+function _find_social_person(state, target_id) {
+  for (const pool_name of ["friends", "recommends", "enemies"]) {
+    for (const item of state[pool_name] || []) {
+      if (String(item.PlayerId) === target_id) {
+        return JSON.parse(JSON.stringify(item));
+      }
+    }
+  }
+  for (const f of _normalize_fixtures()) {
+    if (String(f.PlayerId) === target_id) {
+      return _fixture_to_social_player(f);
+    }
+  }
+  return null;
+}
+
+export function _handle_friend_social(conn, player_id, key, data, ctx) {
+  const state = load_feature_state(conn, player_id, "social", _default_social_state);
+  const inbox = mp.loadFriendInbox(conn, player_id);
+  const friends = state.friends || (state.friends = []);
+  const recommends = state.recommends || (state.recommends = []);
+  const messages = state.messages || (state.messages = []);
+  const sta_messages = state.sta_messages || (state.sta_messages = []);
+
+  // Merge real bidirectional friends from shared inbox
+  const mergedFriendsMap = new Map();
+  for (const realFid of inbox.friendIds) {
+    const card = mp.toSocialPlayerCard(conn, realFid);
+    if (card) {
+      const localMatch = friends.find((f) => String(f.PlayerId) === String(realFid));
+      if (localMatch) {
+        card.IsSendSTA = _safe_int(localMatch.IsSendSTA, 0);
+        card.IsGetSTA = _safe_int(localMatch.IsGetSTA, 0);
+        card.IsReceiveSTA = _safe_int(localMatch.IsReceiveSTA, 0);
+        card.CanSendSTA = !card.IsSendSTA;
+        card.CanGetSTA = !card.IsGetSTA;
+      }
+      mergedFriendsMap.set(String(realFid), card);
+    }
+  }
+  for (const f of friends) {
+    const pid = String(f.PlayerId);
+    if (!mergedFriendsMap.has(pid)) {
+      const cloneF = JSON.parse(JSON.stringify(f));
+      const sent = _safe_int(cloneF.IsSendSTA, 0) !== 0 || cloneF.CanSendSTA === false || cloneF.CanSendSTA === 0;
+      cloneF.CanSendSTA = !sent;
+      cloneF.CanGetSTA = !(_safe_int(cloneF.IsGetSTA, 0) !== 0 || cloneF.CanGetSTA === false || cloneF.CanGetSTA === 0);
+      mergedFriendsMap.set(pid, cloneF);
+    }
+  }
+  const mergedFriends = Array.from(mergedFriendsMap.values()).map((f) => ({
+    ...f,
+    CanSendSTA: Boolean(f.CanSendSTA && !_safe_int(f.IsSendSTA, 0)),
+    CanGetSTA: Boolean(f.CanGetSTA && !_safe_int(f.IsGetSTA, 0)),
+  }));
+
+  // Merge real incoming friend applies + real messages + real STA gifts
+  const mergedMessages = [
+    ...inbox.applies.map((a) => ({ ...a })),
+    ...inbox.messages.map((m) => ({ ...m })),
+    ...messages.map((m) => ({ ...m })),
+  ];
+  const mergedSta = [
+    ...inbox.staGifts.map((s) => ({ ...s, PlayerName: s.PlayerName || s.Name || "Hảo hữu", Name: s.Name || s.PlayerName || "Hảo hữu" })),
+    ...sta_messages.map((s) => ({ ...s, PlayerName: s.PlayerName || s.Name || "Hảo hữu", Name: s.Name || s.PlayerName || "Hảo hữu" })),
+  ];
+
+  // --- Friend list & discovery ---
+  if (key === "friend.getfriendlist" || key === "friend.getallfriendinfo" || key === "friend.getfriendinfo") {
+    return ok(mergedFriends);
+  }
+
+  if (key === "friend.getrecommendfriends" || key === "friend.getrecommendfriendlist" || key === "friend.recommendfriends") {
+    const friend_ids = new Set(mergedFriends.map(f => String(f.PlayerId)));
+    friend_ids.add(String(player_id));
+    const sid = mp.getPlayerServerId(conn, player_id);
+    const realCandidates = mp.listRealPlayers(conn, { serverId: sid, excludePlayerId: player_id, limit: 15 })
+      .filter((p) => !friend_ids.has(String(p.PlayerId)));
+    const seen = new Set(realCandidates.map((p) => String(p.PlayerId)));
+    const recs = [...realCandidates];
+    for (const r of [...recommends, ..._normalize_fixtures().map(_fixture_to_social_player)]) {
+      const pid = String(r.PlayerId);
+      if (friend_ids.has(pid) || seen.has(pid)) continue;
+      seen.add(pid);
+      recs.push(JSON.parse(JSON.stringify(r)));
+    }
+    return ok(recs.slice(0, 15));
+  }
+
+  if (key === "friend.searchfriend" || key === "friend.findfriend") {
+    const keyword = String(_arg(data, 0, "") || "").trim().toLowerCase();
+    const realAll = mp.listRealPlayers(conn, { serverId: null, excludePlayerId: player_id, limit: 50 });
+    const pool = [
+      ...realAll,
+      ...mergedFriends,
+      ...recommends,
+      ..._normalize_fixtures().map(_fixture_to_social_player),
+    ];
+    const seen = new Set();
+    const results = [];
+    for (const p of pool) {
+      const pid = String(p.PlayerId);
+      if (seen.has(pid) || pid === String(player_id)) continue;
+      if (!keyword || pid.toLowerCase().includes(keyword) || String(p.Name).toLowerCase().includes(keyword)) {
+        seen.add(pid);
+        results.push(JSON.parse(JSON.stringify(p)));
+      }
+    }
+    return ok(results);
+  }
+
+  if (key === "friend.deletefriend" || key === "friend.removefriend") {
+    const target_id = String(_arg(data, 0, ""));
+    state.friends = friends.filter(f => String(f.PlayerId) !== target_id);
+    mp.unlinkFriendsBidirectional(conn, player_id, target_id);
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id });
+  }
+
+  // --- Friend apply & response ---
+  if (key === "friend.getfriendapplylist" || key === "friend.getapplylist") {
+    const applies = mergedMessages.filter(m => _safe_int(m.Type) === 1);
+    return ok(applies);
+  }
+
+  if (key === "friend.friendapplyresponse" || key === "friend.agreefriendapply" || key === "friend.refusefriendapply") {
+    const target_id = String(_arg(data, 0, ""));
+    let is_agree;
+    if (key === "friend.agreefriendapply") is_agree = true;
+    else if (key === "friend.refusefriendapply") is_agree = false;
+    else is_agree = Boolean(_arg(data, 1, true));
+
+    state.messages = messages.filter(m =>
+      !(_safe_int(m.Type) === 1 && String(m.SendPlayerId) === target_id)
+    );
+    inbox.applies = inbox.applies.filter(m => String(m.SendPlayerId) !== target_id);
+    mp.saveFriendInbox(conn, player_id, inbox);
+
+    if (is_agree && target_id) {
+      mp.linkFriendsBidirectional(conn, player_id, target_id);
+      if (!friends.some(f => String(f.PlayerId) === target_id)) {
+        const person = mp.toSocialPlayerCard(conn, target_id) || _find_social_person(state, target_id) || {
+          PlayerId: target_id,
+          Name: `Player_${target_id}`,
+          Lv: 30,
+          FAP: 30000,
+          HeadImageId: 12010001,
+          FashionModelId: 0,
+          VIP: 0,
+          Vip: 0,
+          IsOnline: 1,
+          LastLoginTime: nowTs(),
+          IsSendSTA: 0,
+          IsGetSTA: 0,
+          IsReceiveSTA: 0,
+          CanSendSTA: 1,
+          CanGetSTA: 1,
+        };
+        friends.push(person);
+      }
+      state.recommends = recommends.filter(r => String(r.PlayerId) !== target_id);
+    }
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id, IsAgree: is_agree ? 1 : 0 });
+  }
+
+  if (key === "friend.friendapply" || key === "friendmessage.friendapply") {
+    const target_id = String(_arg(data, 0, ""));
+    const msg_text = String(_arg(data, 1, "") || "");
+    const applied = state.applied || (state.applied = []);
+    if (target_id && !applied.includes(target_id)) {
+      applied.push(target_id);
+    }
+    if (target_id) {
+      mp.deliverFriendApply(conn, player_id, target_id, msg_text);
+    }
+    if (msg_text) {
+      const sent = state.sent_messages || (state.sent_messages = []);
+      sent.push({ ToPlayerId: target_id, Content: msg_text, SendTime: nowTs() });
+    }
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id });
+  }
+
+  // --- Friend STA ---
+  if (key === "friend.sendsta" || key === "friend.givefriendsta" || key === "friend.sendfriendsta") {
+    const target_id = String(_arg(data, 0, ""));
+    for (const f of friends) {
+      if (String(f.PlayerId) === target_id) {
+        f.IsSendSTA = 1;
+        f.CanSendSTA = 0;
+        break;
+      }
+    }
+    if (target_id) mp.deliverFriendSta(conn, player_id, target_id, 5);
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id, IsSendSTA: 1 });
+  }
+
+  if (key === "friend.receivesta" || key === "friend.getsta" || key === "friend.receivefriendsta") {
+    const target_id = String(_arg(data, 0, ""));
+    let gained = 0;
+    for (const f of friends) {
+      if (!target_id || String(f.PlayerId) === target_id) {
+        if (_safe_int(f.IsGetSTA) === 0) {
+          f.IsGetSTA = 1;
+          f.IsReceiveSTA = 1;
+          f.CanGetSTA = 0;
+          gained += 2;
+        }
+      }
+    }
+    for (const m of inbox.staGifts) {
+      if (!target_id || String(m.PlayerId) === target_id || String(m.Id) === target_id) {
+        if (_safe_int(m.IsGet) === 0) {
+          m.IsGet = 1;
+          gained += _safe_int(m.STA, 5);
+        }
+      }
+    }
+    mp.saveFriendInbox(conn, player_id, inbox);
+    for (const m of sta_messages) {
+      if (!target_id || String(m.PlayerId) === target_id || String(m.Id) === target_id) {
+        if (_safe_int(m.IsGet) === 0) {
+          m.IsGet = 1;
+          gained = Math.max(gained, _safe_int(m.STA, 2));
+        }
+      }
+    }
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id, GetSTA: gained || 2 });
+  }
+
+  if (key === "friend.onekeysendsta" || key === "friend.onekeygivesta" ||
+      key === "friend.batchsendfriendsta" || key === "friendmessage.batchsendfriendsta") {
+    for (const f of mergedFriends) {
+      f.IsSendSTA = 1;
+      f.CanSendSTA = 0;
+      mp.deliverFriendSta(conn, player_id, f.PlayerId, 5);
+    }
+    for (const f of friends) {
+      f.IsSendSTA = 1;
+      f.CanSendSTA = 0;
+    }
+    save_feature_state(conn, player_id, "social", state);
+    return ok(mergedFriends);
+  }
+
+  if (key === "friend.onekeyreceivesta" || key === "friend.onekeygetsta") {
+    let total_sta = 0;
+    for (const f of friends) {
+      if (_safe_int(f.IsGetSTA) === 0) {
+        f.IsGetSTA = 1;
+        f.IsReceiveSTA = 1;
+        f.CanGetSTA = 0;
+        total_sta += 2;
+      }
+    }
+    for (const m of inbox.staGifts) {
+      if (_safe_int(m.IsGet) === 0) {
+        m.IsGet = 1;
+        total_sta += _safe_int(m.STA, 5);
+      }
+    }
+    mp.saveFriendInbox(conn, player_id, inbox);
+    for (const m of sta_messages) m.IsGet = 1;
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ GetSTA: total_sta, FriendList: mergedFriends });
+  }
+
+  if (key === "friend.onekeysendandgetsta" || key === "friend.sendandgetsta" ||
+      key === "friend.batchreceiveandsendsta" || key === "friendmessage.batchreceiveandsendsta") {
+    let total_sta = 0;
+    for (const f of mergedFriends) {
+      mp.deliverFriendSta(conn, player_id, f.PlayerId, 5);
+    }
+    for (const f of friends) {
+      f.IsSendSTA = 1;
+      f.CanSendSTA = 0;
+      if (_safe_int(f.IsGetSTA) === 0) {
+        f.IsGetSTA = 1;
+        f.IsReceiveSTA = 1;
+        f.CanGetSTA = 0;
+        total_sta += 2;
+      }
+    }
+    for (const m of inbox.staGifts) {
+      if (_safe_int(m.IsGet) === 0) {
+        m.IsGet = 1;
+        total_sta += _safe_int(m.STA, 5);
+      }
+    }
+    mp.saveFriendInbox(conn, player_id, inbox);
+    for (const m of sta_messages) m.IsGet = 1;
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ GetSTA: total_sta, FriendList: mergedFriends });
+  }
+
+  // --- Friend messages ---
+  if (key === "friendmessage.getfriendmessagebypage" || key === "friendmessage.getfriendmessage") {
+    const page = Math.max(0, _safe_int(_arg(data, 0), 0));
+    const page_size = Math.max(1, _safe_int(_arg(data, 1), 10));
+    const start = page * page_size;
+    return ok(mergedMessages.slice(start, start + page_size));
+  }
+
+  if (key === "friendmessage.sendfriendmessage") {
+    const target_id = String(_arg(data, 0, ""));
+    const text = String(_arg(data, 1, "") || "");
+    const sent = state.sent_messages || (state.sent_messages = []);
+    sent.push({ ToPlayerId: target_id, Content: text, SendTime: nowTs() });
+    if (target_id) mp.deliverFriendMessage(conn, player_id, target_id, text);
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ PlayerId: target_id });
+  }
+
+  if (key === "friendmessage.getfriendstamessages") {
+    return ok({
+      STAData: mergedSta,
+      STADrawLeftCount: mergedSta.filter((m) => _safe_int(m.IsGet, 0) === 0).length,
+    });
+  }
+
+  if (key === "friendmessage.getstamessage" || key === "friendmessage.getfriendstamessage") {
+    return ok(mergedSta);
+  }
+
+  if (key === "friendmessage.deletemessage" || key === "friendmessage.deletefriendmessage") {
+    const msg_id = _safe_int(_arg(data, 0), -1);
+    state.messages = messages.filter(m => _safe_int(m.Id) !== msg_id);
+    inbox.messages = inbox.messages.filter(m => _safe_int(m.Id) !== msg_id);
+    inbox.applies = inbox.applies.filter(m => _safe_int(m.Id) !== msg_id);
+    mp.saveFriendInbox(conn, player_id, inbox);
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ Id: msg_id });
+  }
+
+  if (key === "friendmessage.onekeyagree" || key === "friendmessage.onekeyrefuse" ||
+      key === "friend.batchfriendapply" || key === "friendmessage.batchfriendapply") {
+    const agree = key !== "friendmessage.onekeyrefuse";
+    const allApplies = [
+      ...inbox.applies,
+      ...messages.filter((m) => _safe_int(m.Type) === 1),
+    ];
+    for (const m of allApplies) {
+      if (agree) {
+        const tid = String(m.SendPlayerId);
+        mp.linkFriendsBidirectional(conn, player_id, tid);
+        if (!friends.some(f => String(f.PlayerId) === tid)) {
+          friends.push(mp.toSocialPlayerCard(conn, tid) || _find_social_person(state, tid) || {
+            PlayerId: tid,
+            Name: m.SendPlayerName || `Player_${tid}`,
+            Lv: _safe_int(m.SendPlayerLv, 30),
+            FAP: _safe_int(m.SendPlayerFAP, 30000),
+            HeadImageId: _safe_int(m.HeadImageId, 12010001),
+            FashionModelId: _safe_int(m.FashionModelId, 0),
+            IsOnline: 1,
+            IsSendSTA: 0,
+            IsGetSTA: 0,
+            IsReceiveSTA: 0,
+            CanSendSTA: 1,
+            CanGetSTA: 1,
+          });
+        }
+      }
+    }
+    inbox.applies = [];
+    mp.saveFriendInbox(conn, player_id, inbox);
+    state.messages = messages.filter((m) => _safe_int(m.Type) !== 1);
+    save_feature_state(conn, player_id, "social", state);
+    return ok({ IsAgree: agree ? 1 : 0 });
+  }
+
+  // --- Shared Enemy list (populated by real PvP / Cross-Server / GDDH attacks) ---
+  if (key === "enemy.getenemylist" || key === "enemy.getenemyinfo") {
+    return ok(mp.loadPlayerEnemies(conn, player_id));
+  }
+
+  if (key === "enemy.deleteenemy") {
+    const target_id = String(_arg(data, 0, ""));
+    mp.deleteEnemy(conn, player_id, target_id);
+    return ok({ PlayerId: target_id });
+  }
+
+  if (key === "enemy.addenemy") {
+    const target_id = String(_arg(data, 0, ""));
+    if (target_id) mp.addManualEnemy(conn, player_id, target_id);
+    return ok({ PlayerId: target_id });
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// GDDH (Round32G) Shop Catalog & Handler
+// ---------------------------------------------------------------------------
+
+export const _GDDH_SHOP_CATALOG = [
+  [1, 1111, 0, 300, 100, 0, 0, 1, 1],
+  [2, 1606, 16060005, 20, 400, 0, 0, 1, 1],
+  [3, 1111, 0, 500, 100, 0, 0, 1, 1],
+  [4, 1606, 16060005, 50, 1000, 0, 0, 1, 1],
+  [5, 1111, 0, 800, 100, 0, 0, 1, 1],
+  [6, 1606, 16060005, 80, 1600, 0, 0, 1, 1],
+  [7, 1501, 15010002, 1, 100, 150, 0, 0, 1],
+  [8, 1501, 15010009, 1, 100, 150, 0, 0, 1],
+  [9, 1501, 15010018, 1, 100, 150, 0, 0, 1],
+  [10, 1302, 13020404, 1, 400, 0, 0, 1, 1],
+  [11, 1303, 13030404, 1, 700, 0, 0, 1, 1],
+  [12, 1304, 13040404, 1, 900, 0, 0, 1, 1],
+  [13, 1301, 13010404, 1, 1200, 0, 0, 1, 1],
+  [14, 1501, 15010004, 1, 20, 30, 0, 0, 1],
+  [15, 1501, 15010014, 1, 20, 30, 0, 0, 1],
+  [16, 1501, 15010023, 1, 20, 30, 0, 0, 1],
+];
+
+function _round32g_gddh_default(now) {
+  return {
+    IsApply: 0,
+    IsInTruce: 0,
+    BuyRankCount: 0,
+    LastRecoveTime: now,
+    LastRefreshTime: now,
+    GDDHCoin: 500,
+    RankCount: 5,
+    Rank: 7,
+    GroupId: 1,
+    Integral: 100,
+    HistortRank: 7,
+    PerRankCount: 5,
+    ReceiveIdList: [],
+  };
+}
+
+function _round32g_gddh_rows(conn, player_id, state, ctx) {
+  // Cross-server GDDH: pull REAL players across ALL servers (S1 + S2) first, then pad with bots
+  const realPeers = mp.listRealPlayers(conn, { serverId: null, excludePlayerId: player_id, limit: 15 });
+  const fixtures = _normalize_fixtures();
+  const seen = new Set([String(player_id)]);
+  const pool = [];
+  for (const p of realPeers) {
+    const pid = String(p.PlayerId);
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    pool.push(p);
+  }
+  for (const fx of fixtures) {
+    const pid = String(fx.PlayerId);
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    pool.push(fx);
+  }
+  const targets = pool.slice(0, 6);
+  while (targets.length < 3) {
+    const rank = targets.length + 1;
+    targets.push(_round32g_rank_strings({
+      PlayerId: `gddh_npc_${rank}`,
+      Rank: rank,
+      HeadImageId: 12010001,
+      FashionModelId: 0,
+      Lv: 35,
+      Name: `Đối thủ ${rank}`,
+      FAP: 10000,
+    }));
+  }
+  for (let rank = 0; rank < targets.length; rank++) {
+    const row = targets[rank];
+    row.Rank = rank + 1;
+    row.GroupId = state.GroupId;
+    row.Integral = Math.max(100, 300 - (rank + 1) * 15);
+    row.HeadImageId = _safe_int(row.HeadImageId, 12010001);
+    row.FashionModelId = _safe_int(row.FashionModelId, 0);
+    row.Lv = _safe_int(row.Lv, 35);
+    row.FAP = _safe_int(row.FAP, 10000);
+    row.ServerName = row.ServerName || mp.getServerName(row.ServerId ?? 1);
+    row.Zone = row.Zone || row.ServerName;
+  }
+  const own = _build_self_rank_row(conn, player_id, state.Rank, ctx);
+  own.GroupId = state.GroupId;
+  own.Integral = state.Integral;
+
+  const groups = {};
+  const labels = ["One", "Two", "Three", "Four"];
+  for (let group = 1; group <= 4; group++) {
+    const rows = targets.map(row => ({ ...row, GroupId: group }));
+    if (group === own.GroupId) {
+      rows.push(own);
+    }
+    rows.sort((a, b) => _safe_int(b.Integral, 0) - _safe_int(a.Integral, 0) || _safe_int(b.FAP, 0) - _safe_int(a.FAP, 0));
+    rows.forEach((r, idx) => { r.Rank = idx + 1; });
+    if (group === own.GroupId) {
+      state.Rank = own.Rank;
+    }
+    groups[labels[group - 1]] = rows;
+  }
+  const { guild: myGuild } = mp.getPlayerGuild(conn, player_id);
+  groups.GuildInfo = [{
+    IsSelfGuild: 1,
+    Rank: 1,
+    GuildName: myGuild ? myGuild.Name : "Khuyển Dạ Xoa",
+    Integral: 500,
+    LV: myGuild ? myGuild.Lv : 3,
+  }];
+  return [targets, groups];
+}
+
+export function _round32g_handle_gddh(conn, player_id, key, data, ctx) {
+  if (key === "gddh.getwrestleracerevivelist") {
+    return ok([]);
+  }
+  if (key === "gddhshop.getwrestleraceshopinfo") {
+    const shop_state = load_feature_state(conn, player_id, "gddh_shop", () => ({ purchased: {} }));
+    const purchased = (shop_state && typeof shop_state === "object" && shop_state.purchased) ? shop_state.purchased : {};
+    const rows = [];
+    for (const [sid, tid, mid, num, cost, per_max, season_max, total_max, need_lv] of _GDDH_SHOP_CATALOG) {
+      const bought = _safe_int(purchased[String(sid)], 0);
+      rows.push({
+        Id: sid,
+        ShopId: sid,
+        TypeId: tid,
+        ModelId: mid,
+        Num: num,
+        NeedLv: need_lv,
+        NeedGDDHCoin: cost,
+        PerMaxNum: per_max,
+        BuyNum: per_max > 0 ? bought : 0,
+        SeasonMaxNum: season_max,
+        BuySeasonNum: season_max > 0 ? bought : 0,
+        TotalMaxNum: total_max,
+        BuyTotalNum: bought,
+      });
+    }
+    return ok(rows);
+  }
+
+  const methods = new Set([
+    "gddh.signupinfo",
+    "gddh.getwrestleraceinfo",
+    "gddh.refreshranklist",
+    "gddh.refreshwrestleraceranklist",
+    "gddh.applygroup",
+    "gddh.buyrankcount",
+    "gddh.rankwrestlerace",
+    "gddh.receivereward",
+  ]);
+  if (!methods.has(key)) {
+    return null;
+  }
+
+  const now = nowTs();
+  const defaults = _round32g_gddh_default(now);
+  let state = load_feature_state(conn, player_id, "gddh", () => ({}));
+  state = { ...defaults, ...state };
+  if (temp_unlimited_config.is_unlimited()) {
+    state.GDDHCoin = Math.max(_safe_int(state.GDDHCoin, 0), 999999);
+  }
+
+  if (key === "gddh.signupinfo") {
+    return ok({
+      IsSignUp: 1,
+      Signup: 1,
+      State: 1,
+      SeasonId: 1,
+      StartTime: now,
+      EndTime: now + 604800,
+      Rank: state.Rank,
+      IsFirst: 0,
+      IsJoin: state.IsApply,
+      InitBeginDate: now - 7200,
+      BeginDate: now - 3600,
+      EndDate: now + 86400,
+      EndRewardDate: now + 172800,
+    });
+  }
+
+  if (key === "gddh.applygroup") {
+    const group = _safe_int(_arg(data, 0), state.GroupId);
+    if (group < 1 || group > 4) return err("Invalid group");
+    state.GroupId = group;
+    state.IsApply = 1;
+    save_feature_state(conn, player_id, "gddh", state);
+    return ok({ GroupId: group });
+  }
+
+  if (key === "gddh.buyrankcount") {
+    const count = _safe_int(_arg(data, 0, 1));
+    if (count < 1) return err("Invalid rank count");
+    state.BuyRankCount += count;
+    state.RankCount += count;
+    state.LastRecoveTime = now;
+    save_feature_state(conn, player_id, "gddh", state);
+    return ok({
+      BuyRankCount: state.BuyRankCount,
+      RankCount: state.RankCount,
+      LastRecoveTime: state.LastRecoveTime,
+    });
+  }
+
+  if (key === "gddh.receivereward") {
+    const reward_id = _safe_int(_arg(data, 0));
+    if (reward_id < 1 || reward_id > state.Integral) return err("Unavailable reward");
+    if (state.ReceiveIdList.some(v => _safe_int(v) === reward_id)) {
+      return ok({ BaseGetGameResourceList: [] });
+    }
+    state.ReceiveIdList.push(reward_id);
+    const rewards = [rpc_economy_shops._round32g_reward()];
+    const avatar = grant_reward_list(conn, player_id, rewards, ctx);
+    save_feature_state(conn, player_id, "gddh", state);
+    return ok({ BaseGetGameResourceList: rewards }, avatar);
+  }
+
+  if (key === "gddh.rankwrestlerace") {
+    if (state.RankCount < 1) return err("No rank attempts");
+    const [targets] = _round32g_gddh_rows(conn, player_id, state, ctx);
+    const target_id = String(_arg(data, 0));
+    const target = targets.find(row => String(row.PlayerId) === target_id);
+    if (!target) return err("Unknown challenger");
+    const fight = mp.buildRealOpponentFightInfo(
+      conn,
+      player_id,
+      target_id,
+      ctx,
+      _safe_int(target.HeadImageId, 12011005),
+      _safe_int(target.FAP, 30000),
+      "gddh",
+      target
+    );
+    const isWin = fight.IsWinFight === 1;
+    const winInt = isWin ? 1 : 0;
+    const addIntegral = isWin ? 10 : 5;
+    state.RankCount -= 1;
+    state.Integral += addIntegral;
+    if (isWin) {
+      state.Rank = Math.min(state.Rank, target.Rank);
+      state.HistortRank = Math.min(state.HistortRank, state.Rank);
+    }
+    state.LastRecoveTime = now;
+    save_feature_state(conn, player_id, "gddh", state);
+    const [, ranks] = _round32g_gddh_rows(conn, player_id, state, ctx);
+    const label = ["One", "Two", "Three", "Four"][state.GroupId - 1];
+    mp.recordEnemyAttack(conn, player_id, target_id, "gddh");
+    return ok({
+      FightInfo: fight,
+      IsWin: winInt,
+      IsWinFight: winInt,
+      FightResult: winInt,
+      AddIntegral: addIntegral,
+      IntegralRewardIdList: state.ReceiveIdList,
+      RankCount: state.RankCount,
+      Rank: state.Rank,
+      Integral: state.Integral,
+      GddhRankList: ranks[label],
+      GddhRankTargetList: targets,
+      LastRecoveTime: now,
+    });
+  }
+
+  const [targets, ranks] = _round32g_gddh_rows(conn, player_id, state, ctx);
+  if (key === "gddh.getwrestleraceinfo") {
+    return ok({
+      ...state,
+      LastRecoveTime: now,
+      LastRefreshTime: now,
+      GddhRankList: ranks,
+      GddhRankTargetList: targets,
+    });
+  }
+
+  state.LastRefreshTime = now;
+  save_feature_state(conn, player_id, "gddh", state);
+  return ok({ GddhRankTargetList: targets, LastRefreshTime: now });
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher
+// ---------------------------------------------------------------------------
+
+export function handle_social_rpc(conn, player_id, key, data, ctx) {
+  const norm_key = String(key || "").toLowerCase();
+  const args = Array.isArray(data) ? data : (data === null || data === undefined ? [] : [data]);
+  const context = ctx && typeof ctx === "object" ? ctx : {};
+
+  if (norm_key.startsWith("gddh.") || norm_key.startsWith("gddhshop.")) {
+    return _round32g_handle_gddh(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("pvp.") || norm_key.startsWith("pvpshop.")) {
+    return _handle_pvp(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("leaderboard.") || norm_key.startsWith("pvpinter.") ||
+      norm_key.startsWith("slot.") || norm_key.startsWith("slotformation.")) {
+    return _handle_leaderboard(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("lightenstar.")) {
+    return _handle_lightenstar(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("glory.")) {
+    return _handle_glory(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("xhzw.")) {
+    return _handle_xhzw(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("reborninfo.")) {
+    return _handle_reborninfo(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("guild.") || norm_key.startsWith("guildreward.") || norm_key.startsWith("teambattleinfo.")) {
+    return _handle_guild(conn, player_id, norm_key, args, context);
+  }
+
+  if (norm_key.startsWith("friend.") || norm_key.startsWith("friendmessage.") || norm_key.startsWith("enemy.")) {
+    return _handle_friend_social(conn, player_id, norm_key, args, context);
+  }
+
+  return null;
+}

@@ -1,0 +1,1823 @@
+#!/usr/bin/env node
+/**
+ * InuYasha Web Standalone Node.js Backend & Static Server
+ * Uses ONLY Node.js built-in modules (node:http, node:fs, node:path, node:os, node:sqlite).
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+import {
+  NodeSqliteDB,
+  TursoHttpClient,
+  TursoWriteRecorderConn,
+} from "./js_backend/db_adapter.js";
+import { setRuntimeEnv } from "./js_backend/runtime_env.js";
+import {
+  initDbSchema,
+  createReadableViews,
+  ensureFullPlayerLvRelation,
+  handleSdkRequest,
+  handleSdkTursoRequest,
+  handleServerlistRequest,
+  handleServerlistTursoRequest,
+  extractServerlistCandidates,
+} from "./js_backend/server_init_helpers.js";
+import { migrateDbIdsToCleanNumeric } from "./js_backend/seq_id.js";
+import {
+  handleRpcRequest,
+  extractPlayerLoginCandidates,
+} from "./js_backend/server_core.js";
+import * as mp from "./js_backend/multiplayer_store.js";
+import * as admin_engine from "./js_backend/admin_engine.js";
+import { ensureTursoIndexes, loadLocalTursoConfig, pullTursoToSqlite } from "./sync_turso.mjs";
+
+const WEB_ROOT = path.dirname(fileURLToPath(import.meta.url));
+const APP_VERSION = "r194";
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".lua": "text/plain; charset=utf-8",
+  ".luac": "application/octet-stream",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
+  ".wav": "audio/wav",
+  ".mp4": "video/mp4",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".atlas": "text/plain; charset=utf-8",
+  ".skel": "application/octet-stream",
+  ".plist": "application/xml; charset=utf-8",
+  ".fnt": "text/plain; charset=utf-8",
+  ".tmx": "application/xml; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".mobileconfig": "application/x-apple-aspen-config; charset=utf-8",
+};
+
+function isTailscaleCgnat(ip) {
+  const parts = String(ip || "").split(".").map(Number);
+  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127;
+}
+
+function detectTailscaleIps() {
+  const found = [];
+  const addIp = (ip, requireCgnat = false) => {
+    const clean = String(ip || "").trim();
+    if (!clean || found.includes(clean)) return;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) {
+      if (!requireCgnat || isTailscaleCgnat(clean)) found.push(clean);
+    }
+  };
+
+  try {
+    const out = execFileSync("tailscale", ["ip", "-4"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    for (const line of out.split(/\r?\n/)) addIp(line, false);
+  } catch {
+    // tailscale CLI optional
+  }
+
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries || []) {
+      if (info.family === "IPv4" && !info.internal) {
+        addIp(info.address, true);
+      }
+    }
+  }
+  return found;
+}
+
+function detectLanIp() {
+  const ifaces = os.networkInterfaces();
+  for (const entries of Object.values(ifaces)) {
+    for (const info of entries || []) {
+      if (info.family === "IPv4" && !info.internal && !isTailscaleCgnat(info.address)) {
+        return info.address;
+      }
+    }
+  }
+  return "";
+}
+
+function parseCliArgs(argv) {
+  const opts = {
+    host: "0.0.0.0",
+    tailscale: false,
+    port: Number(process.env.PORT) || 8089,
+    db: path.join(WEB_ROOT, "data", "inuyasha.db"),
+    initOnly: false,
+    noTurso: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--host" && argv[i + 1]) {
+      opts.host = argv[++i];
+    } else if (arg === "--tailscale") {
+      opts.tailscale = true;
+    } else if (arg === "--port" && argv[i + 1]) {
+      opts.port = parseInt(argv[++i], 10) || Number(process.env.PORT) || 8089;
+    } else if (arg === "--db" && argv[i + 1]) {
+      opts.db = path.resolve(argv[++i]);
+    } else if (arg === "--init-only") {
+      opts.initOnly = true;
+    } else if (arg === "--no-turso") {
+      opts.noTurso = true;
+    }
+  }
+  return opts;
+}
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, X-Admin-Key, X-Idempotency-Key",
+    "Access-Control-Expose-Headers": "X-Inu-Cache, X-Idempotency-Replayed",
+    "Access-Control-Max-Age": "86400",
+  };
+}
+
+function sendJson(res, data, statusCode = 200, extraHeaders = {}) {
+  const raw = Buffer.from(JSON.stringify(data), "utf8");
+  const noStoreHeaders = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, private",
+    Pragma: "no-cache",
+  };
+  const useGzip = Boolean(res._acceptsGzip) && raw.length >= 6144;
+  if (!useGzip) {
+    if (res.writableEnded) return;
+    res.writeHead(statusCode, {
+      ...corsHeaders(),
+      ...noStoreHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(raw.length),
+      ...extraHeaders,
+    });
+    res.end(raw);
+    return;
+  }
+  // Async gzip level 1 on libuv threadpool: 4-5x less CPU than level 5 on Render 0.1 vCPU
+  // while still compressing JSON payloads ~75-85%, preventing Linux CFS throttling stalls.
+  zlib.gzip(raw, { level: 1 }, (err, compressed) => {
+    if (res.writableEnded) return;
+    const body = !err && compressed && compressed.length < raw.length ? compressed : raw;
+    const isGz = body === compressed;
+    res.writeHead(statusCode, {
+      ...corsHeaders(),
+      ...noStoreHeaders,
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(body.length),
+      ...(isGz ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}),
+      ...extraHeaders,
+    });
+    res.end(body);
+  });
+}
+
+// Minimal RFC 6455 WebSocket helper (zero npm dependencies)
+function wsEncodeTextFrame(text) {
+  const payload = Buffer.from(String(text), "utf8");
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x81, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function wsEncodePongFrame(payload) {
+  const p = payload && payload.length < 126 ? payload : Buffer.alloc(0);
+  return Buffer.concat([Buffer.from([0x8a, p.length]), p]);
+}
+
+function wsDecodeFrames(buf) {
+  const frames = [];
+  let offset = 0;
+  while (offset + 2 <= buf.length) {
+    const b0 = buf[offset];
+    const b1 = buf[offset + 1];
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let len = b1 & 0x7f;
+    let pos = offset + 2;
+    if (len === 126) {
+      if (pos + 2 > buf.length) break;
+      len = buf.readUInt16BE(pos);
+      pos += 2;
+    } else if (len === 127) {
+      if (pos + 8 > buf.length) break;
+      len = Number(buf.readBigUInt64BE(pos));
+      pos += 8;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (pos + maskLen + len > buf.length) break;
+    let payload = buf.subarray(pos + maskLen, pos + maskLen + len);
+    if (masked) {
+      const mask = buf.subarray(pos, pos + 4);
+      const unmasked = Buffer.allocUnsafe(len);
+      for (let i = 0; i < len; i++) unmasked[i] = payload[i] ^ mask[i & 3];
+      payload = unmasked;
+    }
+    frames.push({ opcode, payload });
+    offset = pos + maskLen + len;
+  }
+  return { frames, remaining: buf.subarray(offset) };
+}
+
+function pruneChatHistory(hist) {
+  const out = {
+    world: Array.isArray(hist?.world) ? hist.world.slice(-60) : [],
+    guild: {},
+    private: {},
+  };
+  if (hist?.guild && typeof hist.guild === "object") {
+    for (const [k, arr] of Object.entries(hist.guild)) {
+      if (Array.isArray(arr) && arr.length > 0) out.guild[k] = arr.slice(-30);
+    }
+  }
+  if (hist?.private && typeof hist.private === "object") {
+    for (const [k, arr] of Object.entries(hist.private)) {
+      if (Array.isArray(arr) && arr.length > 0) out.private[k] = arr.slice(-30);
+    }
+  }
+  return out;
+}
+
+function normalizeChatMsgData(raw) {
+  const d = raw && typeof raw === "object" ? { ...raw } : {};
+  const fromId = String(d.From?.Id || d.FromId || "");
+  const fromName = String(d.From?.Name || d.FromName || "Chiến Binh");
+  const lv = mp.safeInt(d.From?.Lv ?? d.Lv, 1);
+  const vip = mp.safeInt(d.From?.Vip ?? d.Vip, 0);
+  const unionId = String(d.From?.UnionId || d.UnionId || "");
+  let extraMsg = String(d.From?.ExtraMsg || d.ExtraMsg || "").trim();
+  if (!extraMsg.startsWith("{")) {
+    extraMsg = JSON.stringify({
+      name: fromName,
+      image: 12010004,
+      quality: 13,
+      fashionId: 0,
+      PVPInterLv: 0,
+      vip,
+      lv,
+      userId: fromId,
+      ap: 10000,
+    });
+  }
+  const toPlayerId = String(d.To?.Id || d.ToPlayerId || "");
+  const chType = mp.safeInt(d.ChannelType, 1);
+  const msgText = String(d.Message || "");
+  const msgTime = mp.safeInt(d.Time, Math.floor(Date.now() / 1000));
+  const msgId = String(d.MsgId || `${msgTime}|${chType}|${fromId}|${msgText.slice(0, 32)}`);
+  return {
+    ...d,
+    MsgId: msgId,
+    ChannelType: chType,
+    Message: msgText,
+    From: { Id: fromId, Name: fromName, UnionId: unionId, Lv: lv, Vip: vip, ExtraMsg: extraMsg },
+    ...(toPlayerId ? { To: { Id: toPlayerId, Name: String(d.To?.Name || "") } } : {}),
+    FromId: fromId,
+    FromName: fromName,
+    ToPlayerId: toPlayerId,
+    UnionId: unionId,
+    ExtraMsg: extraMsg,
+    Time: msgTime,
+  };
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function queryToDict(searchParams) {
+  const out = {};
+  for (const [k, v] of searchParams.entries()) {
+    if (!(k in out)) out[k] = [];
+    out[k].push(v);
+  }
+  return out;
+}
+
+function resolveRequestOrigin(req, fallbackOrigin) {
+  const host = req.headers["host"];
+  if (!host) return fallbackOrigin;
+  const proto = String(req.headers["x-forwarded-proto"] || "http").split(",")[0].trim() || "http";
+  return `${proto}://${host}`;
+}
+
+function handleStatic(req, res, urlPath) {
+  if (urlPath === "/favicon.ico") {
+    const fav = path.join(WEB_ROOT, "favicon.ico");
+    if (!fs.existsSync(fav)) {
+      res.writeHead(204, { ...corsHeaders(), "Content-Length": "0" });
+      res.end();
+      return;
+    }
+  }
+
+  let cleanPath = urlPath === "/" ? "/index.html" : urlPath;
+  try {
+    cleanPath = decodeURIComponent(cleanPath);
+  } catch {
+    // keep raw
+  }
+
+  const isMobileConfig = cleanPath.toLowerCase() === "/inuyasha.mobileconfig"
+    || cleanPath.toLowerCase() === "/public/inuyasha.mobileconfig";
+  if (isMobileConfig) {
+    cleanPath = "/public/inuyasha.mobileconfig";
+  }
+
+  const filePath = path.resolve(WEB_ROOT, cleanPath.replace(/^\/+/, ""));
+  const rel = path.relative(WEB_ROOT, filePath);
+  if (rel.startsWith("..") || path.isAbsolute(rel) || !fs.existsSync(filePath)) {
+    res.writeHead(404, corsHeaders());
+    res.end("File Not Found");
+    return;
+  }
+
+  const stat = fs.statSync(filePath);
+  if (stat.isDirectory()) {
+    res.writeHead(404, corsHeaders());
+    res.end("File Not Found");
+    return;
+  }
+
+  if (cleanPath.toLowerCase() === "/index.html") {
+    try {
+      let content = fs.readFileSync(filePath, "utf8");
+      const injectScript = "<script>window.__INU_BACKEND__ = true;</script>";
+      const headIdx = content.toLowerCase().indexOf("<head>");
+      if (headIdx >= 0) {
+        content = content.slice(0, headIdx + 6) + injectScript + content.slice(headIdx + 6);
+      } else {
+        content = injectScript + content;
+      }
+      const buf = Buffer.from(content, "utf8");
+      res.writeHead(200, {
+        ...corsHeaders(),
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(buf.length),
+        "Cache-Control": "no-store",
+      });
+      res.end(buf);
+      return;
+    } catch {
+      // fallthrough to standard static serving
+    }
+  }
+
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = MIME_TYPES[ext] || "application/octet-stream";
+  const rangeHeader = req.headers["range"];
+  if (rangeHeader) {
+    const m = /^bytes=(\d+)-(\d*)/.exec(String(rangeHeader));
+    if (m) {
+      const start = parseInt(m[1], 10);
+      const end = m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+      if (start >= stat.size) {
+        res.writeHead(416, {
+          ...corsHeaders(),
+          "Content-Range": `bytes */${stat.size}`,
+          "Content-Length": "0",
+        });
+        res.end();
+        return;
+      }
+      const length = end - start + 1;
+      res.writeHead(206, {
+        ...corsHeaders(),
+        "Content-Type": mime,
+        "Content-Length": String(length),
+        "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+        "Accept-Ranges": "bytes",
+      });
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+  }
+
+  res.writeHead(200, {
+    ...corsHeaders(),
+    "Content-Type": mime,
+    "Content-Length": String(stat.size),
+    "Accept-Ranges": "bytes",
+    ...(isMobileConfig
+      ? {
+          "Content-Disposition": 'attachment; filename="InuYasha.mobileconfig"',
+          "Cache-Control": "no-cache",
+        }
+      : {}),
+  });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+async function main() {
+  const opts = parseCliArgs(process.argv.slice(2));
+  setRuntimeEnv(process.env);
+
+  setRuntimeEnv(process.env);
+  fs.mkdirSync(path.dirname(opts.db), { recursive: true });
+  const db = new NodeSqliteDB(opts.db);
+  const initConn = db.getConnection();
+  try {
+    initDbSchema(initConn);
+    migrateDbIdsToCleanNumeric(initConn);
+    createReadableViews(initConn);
+    initConn.commit();
+  } finally {
+    initConn.close();
+  }
+
+  let turso = null;
+  let tursoHydrated = false;
+  let tursoLastError = null;
+  let tursoReadsBlocked = false;
+  let tursoRehydrateInFlight = false;
+  let tursoRehydrateTimer = null;
+  let tursoRehydrateAttempts = 0;
+  const chatClients = new Map();
+  let chatHistory = { world: [], guild: {}, private: {} };
+
+  function isTursoQuotaBlockedError(msg) {
+    const s = String(msg || "").toLowerCase();
+    return (
+      s.includes("reads are blocked") ||
+      s.includes("read operations are forbidden") ||
+      s.includes("upgrade your plan") ||
+      s.includes("quota")
+    );
+  }
+
+  function scheduleNextTursoHydrateRetry() {
+    if (!turso || tursoHydrated) return;
+    if (tursoRehydrateTimer) {
+      clearTimeout(tursoRehydrateTimer);
+      tursoRehydrateTimer = null;
+    }
+    // Back off to 5 minutes when Turso plan quota blocks reads (avoid hammering Turso);
+    // otherwise exponential backoff 10s -> 20s -> 40s -> 80s -> 120s.
+    const delayMs = tursoReadsBlocked
+      ? 300_000
+      : Math.min(120_000, 10_000 * Math.pow(2, Math.min(4, tursoRehydrateAttempts)));
+    tursoRehydrateTimer = setTimeout(() => {
+      tursoRehydrateTimer = null;
+      void tryHydrateFromTurso("bg-retry");
+    }, delayMs);
+    if (typeof tursoRehydrateTimer.unref === "function") tursoRehydrateTimer.unref();
+  }
+
+  function warmRuntimeCachesFromDb(conn) {
+    // Invalidate all RAM global read caches so any early request served before
+    // Turso hydration finished can NEVER keep DEFAULT_SYSTEM_CONFIG / empty events pinned.
+    mp.invalidateGlobalStateCache();
+    try {
+      const liveSys = admin_engine.getSystemConfig(conn);
+      admin_engine.getActiveTimedActivityOpenInfo(conn);
+      admin_engine.getEffectiveModulesInfo(conn);
+      admin_engine.bumpLiveSyncVersion();
+      console.log(
+        `[InuYasha Web JS] Loaded live SystemConfig (unlimitedMode=${Boolean(liveSys.unlimitedMode)}, redRecruit=${Boolean(liveSys.redRecruitEnabled)}, maint=${Boolean(liveSys.maintenanceMode)})`
+      );
+    } catch (cfgErr) {
+      console.warn("[InuYasha Web JS] Warm admin cache warning:", cfgErr?.message || cfgErr);
+    }
+    try {
+      chatHistory = pruneChatHistory(mp.loadChatHistory(conn));
+    } catch {
+      chatHistory = { world: [], guild: {}, private: {} };
+    }
+  }
+
+  async function tryHydrateFromTurso(label = "startup") {
+    if (!turso || tursoHydrated || tursoRehydrateInFlight) return tursoHydrated;
+    tursoRehydrateInFlight = true;
+    try {
+      const synced = await pullTursoToSqlite(db, turso);
+      const totalRows = Object.values(synced).reduce((a, b) => a + b, 0);
+      tursoHydrated = true;
+      tursoReadsBlocked = false;
+      tursoRehydrateAttempts = 0;
+      tursoLastError = null;
+      if (tursoRehydrateTimer) {
+        clearTimeout(tursoRehydrateTimer);
+        tursoRehydrateTimer = null;
+      }
+      console.log(`[InuYasha Web JS] Pulled ${totalRows} rows from Turso (${label}) into ${opts.db} (keyset O(N))`);
+      // Ensure secondary indexes exist directly on Turso Cloud so UPDATE/DELETE never do full-table scans.
+      try {
+        await ensureTursoIndexes(turso);
+      } catch (idxErr) {
+        console.warn("[InuYasha Web JS] Ensure Turso indexes warning:", idxErr?.message || idxErr);
+      }
+      const postConn = db.getConnection();
+      try {
+        // Static config table & local views stay strictly in local RAM SQLite (0 Turso reads/writes).
+        ensureFullPlayerLvRelation(postConn);
+        createReadableViews(postConn);
+        warmRuntimeCachesFromDb(postConn);
+        const rec = new TursoWriteRecorderConn(postConn);
+        admin_engine.cleanupUnnamedAccounts(rec);
+        const migRes = migrateDbIdsToCleanNumeric(rec);
+        const writes = rec.drainWrites();
+        for (let i = 0; i < writes.length; i += 80) {
+          await turso.executeBatch(writes.slice(i, i + 80));
+        }
+        if (migRes && !migRes.skipped) {
+          console.log(`[InuYasha Web JS] Clean ID migration applied & synced to Turso:`, JSON.stringify(migRes.stats || {}));
+        }
+        if (writes.length > 0) {
+          warmRuntimeCachesFromDb(postConn);
+        }
+      } catch (lvErr) {
+        console.warn("[InuYasha Web JS] Post-pull sync warning:", lvErr?.message || lvErr);
+      } finally {
+        postConn.close();
+      }
+      return true;
+    } catch (err) {
+      tursoLastError = String(err?.message || err || "Unknown Turso pull error");
+      tursoReadsBlocked = isTursoQuotaBlockedError(tursoLastError);
+      tursoRehydrateAttempts++;
+      console.warn(`[InuYasha Web JS] Turso pull (${label}) failed:`, tursoLastError);
+      scheduleNextTursoHydrateRetry();
+      return false;
+    } finally {
+      tursoRehydrateInFlight = false;
+    }
+  }
+
+  if (!opts.noTurso) {
+    const localCfg = loadLocalTursoConfig(WEB_ROOT);
+    const tursoUrl = String(process.env.TURSO_DATABASE_URL || localCfg.url || "").trim();
+    const tursoToken = String(process.env.TURSO_AUTH_TOKEN || localCfg.token || "").trim();
+    if (tursoUrl && tursoToken) {
+      turso = new TursoHttpClient(tursoUrl, tursoToken);
+      // Wait up to 25s for initial Turso hydration before binding HTTP port so Render
+      // starts fully hydrated while never timing out healthchecks on transient Turso issues.
+      await Promise.race([
+        tryHydrateFromTurso("startup"),
+        new Promise((r) => setTimeout(r, 25_000)),
+      ]);
+      if (!tursoHydrated && !tursoRehydrateTimer) {
+        console.error("[InuYasha Web JS] Turso hydration still pending — scheduling adaptive background retry.");
+        scheduleNextTursoHydrateRetry();
+      }
+    }
+  }
+
+  if (!turso) {
+    const c = db.getConnection();
+    try {
+      warmRuntimeCachesFromDb(c);
+    } finally {
+      c.close();
+    }
+  }
+
+  function wsSend(socket, obj) {
+    try {
+      const str = typeof obj === "string" ? obj : JSON.stringify(obj);
+      socket.write(wsEncodeTextFrame(str));
+    } catch {
+      chatClients.delete(socket);
+      try { socket.destroy(); } catch {}
+    }
+  }
+
+  function broadcastLiveUpdate(conn, reason = "update") {
+    admin_engine.bumpLiveSyncVersion();
+    const payload = admin_engine.getLiveSyncPayload(conn, reason);
+    const frame = JSON.stringify({ Code: 0, CommandType: 99, Data: payload });
+    let sent = 0;
+    for (const [sock] of chatClients.entries()) {
+      wsSend(sock, frame);
+      sent++;
+    }
+    return sent;
+  }
+
+  // Coalesced + deduplicated background write-behind queue for Turso Cloud:
+  // In-memory SQLite is already updated immediately, so gameplay RPCs return
+  // without waiting for a ~70-150ms Singapore->Tokyo round-trip, while rapid
+  // bursts coalesce into 1 HTTP batch and drop superseded full-row overwrites
+  // (especially large player_feature_state.data_json blobs -> saves ~80-90% outbound BW).
+  const tursoWriteQueue = [];
+  let tursoFlushTimer = null;
+  let tursoFlushInFlight = null;
+
+  function tursoWriteDedupeKey(w) {
+    if (!w || typeof w.sql !== "string") return null;
+    const norm = w.sql.replace(/\s+/g, " ").trim();
+    const p = Array.isArray(w.params) ? w.params : [];
+    // Full-row overwrite of player_feature_state (biggest outbound bandwidth consumer)
+    if (
+      /^(?:INSERT\s+OR\s+REPLACE\s+INTO|INSERT\s+INTO)\s+player_feature_state\s*\(\s*player_id\s*,\s*feature\s*,\s*data_json\s*\)/i.test(norm) &&
+      p.length >= 3
+    ) {
+      return { table: "player_feature_state", key: `pfs:${p[0]}:${p[1]}` };
+    }
+    // Full-row overwrite of player_slots metrics/equipment by (player_id, slot_id)
+    if (
+      /^UPDATE\s+player_slots\s+SET\b/i.test(norm) &&
+      /\bWHERE\s+player_id\s*=\s*\?\s+AND\s+slot_id\s*=\s*\?$/i.test(norm) &&
+      !/[+-]\s*\?/.test(norm) &&
+      p.length >= 2
+    ) {
+      return { table: "player_slots", key: `ps:${norm}:${p[p.length - 2]}:${p[p.length - 1]}` };
+    }
+    // Absolute-value UPDATE of player_goods (never dedupe relative num = num + ?)
+    if (
+      /^UPDATE\s+player_goods\s+SET\s+num\s*=\s*\?\s+WHERE\s+player_id\s*=\s*\?\s+AND\s+category\s*=\s*\?\s+AND\s+goods_model_id\s*=\s*\?$/i.test(norm) &&
+      p.length >= 4
+    ) {
+      return { table: "player_goods", key: `pg:${p[1]}:${p[2]}:${p[3]}` };
+    }
+    // Absolute-value UPDATE of players by exact SQL template & player_id (no +/- arithmetic)
+    if (
+      /^UPDATE\s+players\s+SET\b/i.test(norm) &&
+      /\bWHERE\s+player_id\s*=\s*\?$/i.test(norm) &&
+      !/[+-]\s*\?|COALESCE|MAX\(/i.test(norm) &&
+      p.length >= 1
+    ) {
+      return { table: "players", key: `pl:${norm}:${p[p.length - 1]}` };
+    }
+    // Absolute-value UPDATE of player_heroes / player_equips / player_treasures by id
+    if (
+      /^UPDATE\s+(player_heroes|player_equips|player_treasures)\s+SET\b/i.test(norm) &&
+      /\bWHERE\s+id\s*=\s*\?(?:\s+AND\s+player_id\s*=\s*\?)?$/i.test(norm) &&
+      !/[+-]\s*\?/i.test(norm) &&
+      p.length >= 1
+    ) {
+      const tbl = RegExp.$1.toLowerCase();
+      const idIdx = /\bAND\s+player_id\s*=\s*\?$/i.test(norm) ? p.length - 2 : p.length - 1;
+      return { table: tbl, key: `${tbl}:${norm}:${p[idIdx]}` };
+    }
+    return null;
+  }
+
+  function compactTursoBatch(items) {
+    if (!Array.isArray(items) || items.length <= 1) return items || [];
+    const out = [];
+    // key -> index in `out`; invalidated if any DELETE/unknown barrier touches that table
+    const lastIdxByKey = new Map();
+    const keysByTable = new Map();
+
+    const clearTable = (tbl) => {
+      const set = keysByTable.get(tbl);
+      if (!set) return;
+      for (const k of set) lastIdxByKey.delete(k);
+      set.clear();
+    };
+
+    for (const w of items) {
+      const info = tursoWriteDedupeKey(w);
+      if (info) {
+        const prevIdx = lastIdxByKey.get(info.key);
+        if (prevIdx !== undefined) {
+          out[prevIdx] = null; // superseded by newer identical-key full overwrite
+        }
+        const idx = out.length;
+        out.push(w);
+        lastIdxByKey.set(info.key, idx);
+        let tSet = keysByTable.get(info.table);
+        if (!tSet) {
+          tSet = new Set();
+          keysByTable.set(info.table, tSet);
+        }
+        tSet.add(info.key);
+      } else {
+        const sqlLower = String(w?.sql || "").toLowerCase();
+        for (const tbl of ["player_feature_state", "player_slots", "player_goods", "players", "player_heroes", "player_equips", "player_treasures"]) {
+          if (sqlLower.includes(tbl)) clearTable(tbl);
+        }
+        out.push(w);
+      }
+    }
+    return out.filter(Boolean);
+  }
+
+  async function drainTursoQueue() {
+    if (!turso) return;
+    if (tursoFlushInFlight) {
+      await tursoFlushInFlight;
+      if (tursoWriteQueue.length === 0) return;
+    }
+    tursoFlushInFlight = (async () => {
+      while (tursoWriteQueue.length > 0) {
+        const rawChunk = tursoWriteQueue.splice(0, 400);
+        const compacted = compactTursoBatch(rawChunk);
+        for (let i = 0; i < compacted.length; i += 120) {
+          const batch = compacted.slice(i, i + 120);
+          try {
+            await turso.executeBatch(batch);
+          } catch (err) {
+            console.warn("[Turso] Batch flush failed, retrying once:", err?.message || err);
+            try {
+              await new Promise((r) => setTimeout(r, 250));
+              await turso.executeBatch(batch);
+            } catch (err2) {
+              console.error("[Turso] Batch flush retry failed:", err2?.message || err2);
+              // Re-queue failed batch for delayed retry (bounded to prevent OOM) so admin/player writes aren't dropped on transient blips.
+              if (tursoWriteQueue.length + batch.length <= 5000) {
+                for (const item of batch) {
+                  const tries = (item._retryCount || 0) + 1;
+                  if (tries <= 5) {
+                    tursoWriteQueue.push({ sql: item.sql, params: item.params, _retryCount: tries });
+                  }
+                }
+                if (!tursoFlushTimer && tursoWriteQueue.length > 0) {
+                  tursoFlushTimer = setTimeout(() => {
+                    tursoFlushTimer = null;
+                    void drainTursoQueue();
+                  }, 5000);
+                  if (typeof tursoFlushTimer.unref === "function") tursoFlushTimer.unref();
+                }
+              }
+              return;
+            }
+          }
+        }
+      }
+    })();
+    try {
+      await tursoFlushInFlight;
+    } finally {
+      tursoFlushInFlight = null;
+    }
+  }
+
+  function scheduleTursoFlush(writes, immediate = false) {
+    if (!turso || !Array.isArray(writes) || writes.length === 0) return;
+    for (const w of writes) tursoWriteQueue.push(w);
+    if (immediate || tursoWriteQueue.length >= 250) {
+      if (tursoFlushTimer) {
+        clearTimeout(tursoFlushTimer);
+        tursoFlushTimer = null;
+      }
+      void drainTursoQueue();
+      return;
+    }
+    if (!tursoFlushTimer) {
+      tursoFlushTimer = setTimeout(() => {
+        tursoFlushTimer = null;
+        void drainTursoQueue();
+      }, 6000);
+    }
+  }
+
+  // Admin idempotency & anti-duplicate cache (in-flight coalescing + completed replay)
+  const adminIdempotencyCache = new Map(); // key -> { promise, response, expires }
+  const ADMIN_IDEM_TTL_MS = 60_000;
+  const ADMIN_FP_TTL_MS = 3_500;
+  const ADMIN_IDEM_MAX_ENTRIES = 500;
+  const ADMIN_FP_ROUTES = new Set(["reward/send", "email/send", "broadcast", "rankings/reward"]);
+
+  function pruneAdminIdempotencyCache() {
+    const now = Date.now();
+    for (const [k, v] of adminIdempotencyCache.entries()) {
+      if (!v.promise && v.expires <= now) adminIdempotencyCache.delete(k);
+    }
+    if (adminIdempotencyCache.size > ADMIN_IDEM_MAX_ENTRIES) {
+      const evictable = [...adminIdempotencyCache.entries()]
+        .filter(([, v]) => !v.promise)
+        .sort((a, b) => a[1].expires - b[1].expires);
+      const excess = adminIdempotencyCache.size - ADMIN_IDEM_MAX_ENTRIES;
+      for (let i = 0; i < Math.min(excess, evictable.length); i++) {
+        adminIdempotencyCache.delete(evictable[i][0]);
+      }
+    }
+  }
+  const _idemPruneTimer = setInterval(pruneAdminIdempotencyCache, 30_000);
+  if (typeof _idemPruneTimer.unref === "function") _idemPruneTimer.unref();
+
+  function resolveAdminIdempotency(sub, req, bodyStr) {
+    const hdr = String(req.headers["x-idempotency-key"] || "").trim().slice(0, 120);
+    if (hdr) {
+      return { key: `hdr:${sub}:${hdr}`, ttlMs: ADMIN_IDEM_TTL_MS };
+    }
+    if (ADMIN_FP_ROUTES.has(sub)) {
+      const hash = crypto
+        .createHash("sha1")
+        .update(String(bodyStr || ""))
+        .digest("hex")
+        .slice(0, 16);
+      return { key: `fp:${sub}:${hash}`, ttlMs: ADMIN_FP_TTL_MS };
+    }
+    return null;
+  }
+
+  // Fast direct flush for admin writes: bypasses waiting behind gameplay tursoWriteQueue
+  // while guaranteeing Turso delivery (falls back to retry queue ONLY on failure, never double-writes).
+  const activeAdminFlushes = new Set();
+  async function flushAdminWritesFast(writes, timeoutMs = 6000) {
+    if (!turso || !Array.isArray(writes) || writes.length === 0) return;
+    let nextIdx = 0;
+    const directFlush = (async () => {
+      try {
+        while (nextIdx < writes.length) {
+          const batch = writes.slice(nextIdx, nextIdx + 120);
+          await turso.executeBatch(batch);
+          nextIdx += batch.length;
+        }
+      } catch (err) {
+        const remaining = writes.slice(nextIdx);
+        console.warn(
+          `[Turso] Admin fast flush failed (${remaining.length} writes queued for retry):`,
+          err?.message || err
+        );
+        if (remaining.length > 0) {
+          scheduleTursoFlush(remaining, true);
+        }
+      }
+    })();
+    activeAdminFlushes.add(directFlush);
+    directFlush.finally(() => activeAdminFlushes.delete(directFlush));
+
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      if (typeof timer.unref === "function") timer.unref();
+    });
+    try {
+      await Promise.race([directFlush, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function makeRequestDb(baseConn) {
+    if (!turso || !tursoHydrated) {
+      return {
+        conn: baseConn,
+        dbManager: db,
+        flushWrites: async () => {},
+        flushWritesFast: async () => {},
+        flushWritesAsync: () => {},
+        cleanup: () => baseConn.close(),
+      };
+    }
+    const recConn = new TursoWriteRecorderConn(baseConn);
+    const nonClosingConn = {
+      execute: (sql, params) => recConn.execute(sql, params),
+      executemany: (sql, seq) => recConn.executemany(sql, seq),
+      exec: (sql) => recConn.exec(sql),
+      cursor: () => recConn.cursor(),
+      commit: () => recConn.commit(),
+      rollback: () => recConn.rollback(),
+      close: () => {},
+    };
+    return {
+      conn: nonClosingConn,
+      dbManager: { getConnection: () => nonClosingConn },
+      flushWrites: async () => {
+        const writes = recConn.drainWrites();
+        if (writes.length === 0) return;
+        for (const w of writes) tursoWriteQueue.push(w);
+        if (tursoFlushTimer) {
+          clearTimeout(tursoFlushTimer);
+          tursoFlushTimer = null;
+        }
+        await drainTursoQueue();
+      },
+      flushWritesFast: async (timeoutMs = 6000) => {
+        const writes = recConn.drainWrites();
+        if (writes.length === 0) return;
+        await flushAdminWritesFast(writes, timeoutMs);
+      },
+      flushWritesAsync: () => {
+        const writes = recConn.drainWrites();
+        if (writes.length > 0) {
+          scheduleTursoFlush(writes, false);
+        }
+      },
+      cleanup: () => baseConn.close(),
+    };
+  }
+
+  async function hydrateAccountFromTursoIfMissing(cands = []) {
+    if (!turso || !tursoHydrated || !Array.isArray(cands) || cands.length === 0) return false;
+    const cleanCands = [...new Set(cands.map((v) => String(v || "").trim()).filter(Boolean))];
+    if (cleanCands.length === 0) return false;
+
+    const checkConn = db.getConnection();
+    try {
+      for (const cand of cleanCands) {
+        const hit = checkConn
+          .execute(
+            "SELECT account_id FROM accounts WHERE handoff_token = ? OR account_id = ? OR LOWER(account_key) = LOWER(?) LIMIT 1",
+            [cand, cand, cand]
+          )
+          .fetchone();
+        if (hit) return false;
+      }
+    } finally {
+      checkConn.close();
+    }
+
+    try {
+      const accResList = await turso.executeBatch(
+        cleanCands.map((cand) => ({
+          sql: "SELECT * FROM accounts WHERE handoff_token = ? OR account_id = ? OR LOWER(account_key) = LOWER(?) LIMIT 1",
+          params: [cand, cand, cand],
+        })),
+        { timeoutMs: 8000, retries: 1 }
+      );
+      const accFound = accResList.find((r) => r?.rows?.length > 0);
+      const accRow = accFound?.rows?.[0];
+      if (!accRow || !accRow.account_id) return false;
+
+      const accCols = accFound.cols?.length ? accFound.cols : Object.keys(accRow);
+      const accId = accRow.account_id;
+      const [plRes] = await turso.executeBatch(
+        [{ sql: "SELECT * FROM players WHERE account_id = ?", params: [accId] }],
+        { timeoutMs: 8000, retries: 1 }
+      );
+      const playerRows = plRes?.rows || [];
+      const playerCols = plRes?.cols?.length ? plRes.cols : (playerRows[0] ? Object.keys(playerRows[0]) : []);
+      const playerIds = playerRows.map((p) => p.player_id).filter(Boolean);
+
+      const childTables = [
+        "sessions",
+        "player_heroes",
+        "player_slots",
+        "player_equips",
+        "player_treasures",
+        "player_goods",
+        "player_guides",
+        "player_battle_nodes",
+        "player_chapters",
+        "player_feature_state",
+      ];
+      const fetchedChildBatches = [];
+      for (const pid of playerIds) {
+        const resBatch = await turso.executeBatch(
+          childTables.map((tbl) => ({
+            sql: `SELECT * FROM "${tbl}" WHERE player_id = ?`,
+            params: [pid],
+          })),
+          { timeoutMs: 10000, retries: 1 }
+        );
+        fetchedChildBatches.push(resBatch);
+      }
+
+      const wConn = db.getConnection();
+      try {
+        if (typeof wConn.begin === "function") wConn.begin();
+        const insertRows = (tbl, cols, rows) => {
+          if (!cols || cols.length === 0 || !rows || rows.length === 0) return;
+          const colList = cols.map((c) => `"${c}"`).join(", ");
+          const ph = cols.map(() => "?").join(", ");
+          wConn.executemany(
+            `INSERT OR REPLACE INTO "${tbl}" (${colList}) VALUES (${ph})`,
+            rows.map((r) => cols.map((c) => r[c]))
+          );
+        };
+        insertRows("accounts", accCols, [accRow]);
+        insertRows("players", playerCols, playerRows);
+        for (const resBatch of fetchedChildBatches) {
+          for (let i = 0; i < childTables.length; i++) {
+            const tblRes = resBatch?.[i];
+            if (tblRes?.rows?.length) {
+              const cols = tblRes.cols?.length ? tblRes.cols : Object.keys(tblRes.rows[0]);
+              insertRows(childTables[i], cols, tblRes.rows);
+            }
+          }
+        }
+        if (typeof wConn.commit === "function") wConn.commit();
+        console.log(`[Turso On-Demand] Hydrated account=${accId} (${playerIds.length} players) into RAM SQLite`);
+        return true;
+      } catch (wErr) {
+        try {
+          if (typeof wConn.rollback === "function") wConn.rollback();
+        } catch {}
+        throw wErr;
+      } finally {
+        wConn.close();
+      }
+    } catch (err) {
+      console.warn("[Turso On-Demand] Lookup warning:", err?.message || err);
+      return false;
+    }
+  }
+
+  async function hydrateSessionFromTursoIfMissing(sessionId) {
+    const cleanSess = String(sessionId || "").trim();
+    if (!turso || !tursoHydrated || !cleanSess) return false;
+    const checkConn = db.getConnection();
+    try {
+      const hit = checkConn
+        .execute("SELECT player_id FROM sessions WHERE session_id = ? LIMIT 1", [cleanSess])
+        .fetchone();
+      if (hit && hit.player_id) return false;
+    } finally {
+      checkConn.close();
+    }
+    try {
+      const [sessRes] = await turso.executeBatch(
+        [{ sql: "SELECT * FROM sessions WHERE session_id = ? LIMIT 1", params: [cleanSess] }],
+        { timeoutMs: 6000, retries: 1 }
+      );
+      const sessRow = sessRes?.rows?.[0];
+      if (!sessRow || !sessRow.account_id || !sessRow.player_id) return false;
+      await hydrateAccountFromTursoIfMissing([String(sessRow.account_id)]);
+      const wConn = db.getConnection();
+      try {
+        const cols = sessRes.cols?.length ? sessRes.cols : Object.keys(sessRow);
+        const colList = cols.map((c) => `"${c}"`).join(", ");
+        const ph = cols.map(() => "?").join(", ");
+        wConn.execute(
+          `INSERT OR REPLACE INTO "sessions" (${colList}) VALUES (${ph})`,
+          cols.map((c) => sessRow[c])
+        );
+        if (typeof wConn.commit === "function") wConn.commit();
+        console.log(`[Turso On-Demand] Hydrated session for player=${sessRow.player_id} into RAM SQLite`);
+        return true;
+      } finally {
+        wConn.close();
+      }
+    } catch (err) {
+      console.warn("[Turso On-Demand] Session lookup warning:", err?.message || err);
+      return false;
+    }
+  }
+
+  if (opts.initOnly) {
+    console.log(`[InuYasha Web JS] Database initialized at ${opts.db}`);
+    return;
+  }
+
+  const tailscaleIps = detectTailscaleIps();
+  let bindHost = opts.host;
+  if (opts.tailscale || opts.host.trim().toLowerCase() === "tailscale") {
+    if (tailscaleIps.length === 0) {
+      console.error("[InuYasha Web JS] Error: Tailscale IPv4 (100.x.y.z) not detected.");
+      process.exit(1);
+    }
+    bindHost = tailscaleIps[0];
+  }
+
+  const fallbackOrigin =
+    bindHost === "0.0.0.0" || bindHost === "::" || bindHost === ""
+      ? tailscaleIps.length > 0
+        ? `http://${tailscaleIps[0]}:${opts.port}`
+        : `http://127.0.0.1:${opts.port}`
+      : `http://${bindHost}:${opts.port}`;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      res._acceptsGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, corsHeaders());
+        res.end();
+        return;
+      }
+
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const urlPath = parsedUrl.pathname;
+      const pathLower = urlPath.toLowerCase();
+
+      // ---- ADMIN API (/api/admin/*) — Full parity with worker.js ----
+      if (pathLower.startsWith("/api/admin/")) {
+        const expectedSecret = String(process.env.ADMIN_SECRET || process.env.ADMIN_KEY || "").trim();
+        if (!expectedSecret) {
+          return sendJson(res, { ok: false, error: "ADMIN_SECRET / ADMIN_KEY chưa được cấu hình trên Render" }, 503);
+        }
+        const providedKey = String(req.headers["x-admin-key"] || "").trim();
+        let match = providedKey.length === expectedSecret.length;
+        for (let i = 0; i < Math.max(providedKey.length, expectedSecret.length); i++) {
+          if ((providedKey.charCodeAt(i) || 0) !== (expectedSecret.charCodeAt(i) || 0)) match = false;
+        }
+        if (!match) {
+          return sendJson(res, { ok: false, error: "Sai mã bảo mật Admin (Unauthorized)" }, 401);
+        }
+        if (turso && !tursoHydrated) {
+          return sendJson(
+            res,
+            {
+              ok: false,
+              error: "Máy chủ đang khởi động và đồng bộ dữ liệu từ Turso, vui lòng đợi 5-10 giây rồi thử lại!",
+            },
+            503
+          );
+        }
+        const sub = pathLower.slice("/api/admin/".length);
+        let body = {};
+        let bodyStr = "";
+        if (req.method === "POST") {
+          bodyStr = await readBody(req);
+          if (bodyStr) {
+            try { body = JSON.parse(bodyStr); } catch {
+              return sendJson(res, { ok: false, error: "Payload JSON không hợp lệ!" }, 400);
+            }
+          }
+        }
+
+        // Idempotency / duplicate-click guard for admin POST mutations
+        const idemInfo = req.method === "POST" ? resolveAdminIdempotency(sub, req, bodyStr) : null;
+        if (idemInfo) {
+          const existing = adminIdempotencyCache.get(idemInfo.key);
+          const nowMs = Date.now();
+          if (existing) {
+            if (existing.promise) {
+              const resp = await existing.promise;
+              return sendJson(res, resp.data, resp.status, { "X-Idempotency-Replayed": "in-flight" });
+            }
+            if (existing.response && existing.expires > nowMs) {
+              return sendJson(res, existing.response.data, existing.response.status, { "X-Idempotency-Replayed": "cache" });
+            }
+            adminIdempotencyCache.delete(idemInfo.key);
+          }
+        }
+
+        const runAdminRoute = async () => {
+          const reqDb = makeRequestDb(db.getConnection());
+          try {
+            const conn = reqDb.conn;
+            const flushWrites = reqDb.flushWritesFast;
+            if (sub === "dashboard" && req.method === "GET") {
+              const dash = admin_engine.getAdminDashboard(conn, {
+                chatOnline: chatClients.size,
+                dbMode: tursoHydrated ? "render-turso" : "render-sqlite",
+                version: APP_VERSION,
+              });
+              dash.chatHistory = (chatHistory.world || []).slice(-60);
+              return { status: 200, data: { ok: true, data: dash } };
+            }
+            if (sub === "system" && req.method === "POST") {
+              const saved = admin_engine.saveSystemConfig(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "system.save", category: "system", summary: `Cập nhật cấu hình hệ thống (Bảo trì: ${saved.maintenanceMode ? "BẬT" : "TẮT"})`, detail: saved });
+              await flushWrites();
+              return { status: 200, data: { ok: true, systemConfig: saved, pushedOnline: broadcastLiveUpdate(conn, "system") } };
+            }
+            if (sub === "events" && req.method === "POST") {
+              const saved = admin_engine.saveAdminEvents(conn, body.events ?? body.list ?? []);
+              const active = admin_engine.getActiveTimedActivityOpenInfo(conn);
+              admin_engine.appendAuditLog(conn, { action: "events.save", category: "events", summary: `Lưu cấu hình sự kiện (${saved.length} sự kiện)`, detail: { count: saved.length } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, events: saved, activeTimedActivityOpenInfo: active, pushedOnline: broadcastLiveUpdate(conn, "events") } };
+            }
+            if (sub === "modules" && req.method === "POST") {
+              const saved = admin_engine.saveAdminModules(conn, body.modules ?? []);
+              admin_engine.appendAuditLog(conn, { action: "modules.save", category: "modules", summary: `Cập nhật cấu hình tính năng (${saved.length} mục)`, detail: { count: saved.length } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, modules: saved, pushedOnline: broadcastLiveUpdate(conn, "modules") } };
+            }
+            if (sub === "notices" && req.method === "POST") {
+              const saved = admin_engine.saveAdminNotices(conn, body.notices ?? body.list ?? []);
+              admin_engine.appendAuditLog(conn, { action: "notices.save", category: "system", summary: `Lưu bảng tin thông báo (${saved.length} thông báo)`, detail: { count: saved.length } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, notices: saved, pushedOnline: broadcastLiveUpdate(conn, "notices") } };
+            }
+            if (sub === "reward/send" && req.method === "POST") {
+              const result = admin_engine.sendRewardMail(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "reward.send", category: "rewards", summary: `Phát quà "${String(body.title || "").slice(0, 60)}" -> ${String(body.target || "ALL")}`, detail: { target: body.target || "ALL", title: body.title || "", result } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, campaigns: admin_engine.getGlobalRewardCampaigns(conn), pushedOnline: broadcastLiveUpdate(conn, "reward") } };
+            }
+            if (sub === "reward/delete" && req.method === "POST") {
+              const campaigns = admin_engine.deleteGlobalRewardCampaign(conn, body.id);
+              admin_engine.appendAuditLog(conn, { action: "reward.delete", category: "rewards", summary: `Xóa chiến dịch phát quà ID: ${String(body.id || "")}`, detail: { id: body.id } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, campaigns } };
+            }
+            if (sub === "email/send" && req.method === "POST") {
+              const result = admin_engine.sendSystemEmail(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "email.send", category: "rewards", summary: `Gửi thư hệ thống "${String(body.title || "").slice(0, 60)}" -> ${String(body.target || "ALL")}`, detail: { target: body.target || "ALL", title: body.title || "", result } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, pushedOnline: broadcastLiveUpdate(conn, "email") } };
+            }
+            if (sub === "giftcodes" && req.method === "GET") {
+              return { status: 200, data: { ok: true, giftcodes: admin_engine.getGiftCodes(conn) } };
+            }
+            if (sub === "giftcodes" && req.method === "POST") {
+              const saved = admin_engine.saveGiftCodes(conn, body.giftcodes ?? body.list ?? []);
+              admin_engine.appendAuditLog(conn, { action: "giftcodes.save", category: "giftcodes", summary: `Lưu danh sách Giftcode (${saved.length} mã)`, detail: { count: saved.length } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, giftcodes: saved } };
+            }
+            if (sub === "players" && req.method === "GET") {
+              return { status: 200, data: { ok: true, players: admin_engine.listRealPlayers(conn, parsedUrl.searchParams.get("q") || "") } };
+            }
+            if (sub === "db-inspector" && req.method === "GET") {
+              const q = parsedUrl.searchParams.get("q") || parsedUrl.searchParams.get("player_id") || "";
+              return { status: 200, data: { ok: true, inspector: admin_engine.getDbOverviewAndPlayerInspector(conn, q) } };
+            }
+            if (sub === "player/summary" && req.method === "GET") {
+              const pid = parsedUrl.searchParams.get("player_id") || parsedUrl.searchParams.get("id") || "";
+              const summary = admin_engine.getPlayerSummaryAdmin(conn, pid);
+              return { status: 200, data: { ok: true, summary } };
+            }
+            if (sub === "player/reset-password" && req.method === "POST") {
+              const result = await admin_engine.resetPlayerPasswordAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, {
+                action: "player.reset_password",
+                category: "players",
+                summary: `Đặt lại mật khẩu cho ${result.player_name} (TK: ${result.account_key || result.account_id})`,
+                detail: {
+                  player_id: result.player_id,
+                  player_name: result.player_name,
+                  account_id: result.account_id,
+                  account_key: result.account_key,
+                  revoked_sessions: result.revoked_sessions,
+                },
+              });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result } };
+            }
+            if (sub === "player/update" && req.method === "POST") {
+              return { status: 403, data: { ok: false, error: "Không được phép chỉnh sửa chỉ số người chơi! Chỉ hỗ trợ Cấm chơi hoặc Xóa." } };
+            }
+            if (sub === "player/vip" && req.method === "POST") {
+              const result = admin_engine.setPlayerVipAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, {
+                action: "player.vip",
+                category: "players",
+                summary: `Nâng VIP ${result.player_name}: VIP ${result.vipBefore} -> VIP ${result.vipAfter}`,
+                detail: result,
+              });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, players: admin_engine.listRealPlayers(conn, "") } };
+            }
+            if (sub === "player/ban" && req.method === "POST") {
+              const result = admin_engine.setPlayerBan(conn, body);
+              admin_engine.appendAuditLog(conn, { action: result.banned ? "player.ban" : "player.unban", category: "players", summary: `${result.banned ? "Cấm chơi" : "Gỡ cấm"} người chơi ${result.player_id}`, detail: result });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, players: admin_engine.listRealPlayers(conn, "") } };
+            }
+            if (sub === "player/delete" && req.method === "POST") {
+              const result = admin_engine.deletePlayerAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "player.delete", category: "players", summary: `Xóa nhân vật ${result.player_id}`, detail: result });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, players: admin_engine.listRealPlayers(conn, "") } };
+            }
+            if (sub === "catalog" && req.method === "GET") {
+              const kind = parsedUrl.searchParams.get("kind") || "all";
+              const q = parsedUrl.searchParams.get("q") || "";
+              const lim = Math.min(600, Math.max(20, Number(parsedUrl.searchParams.get("limit")) || 500));
+              const items = admin_engine.searchCatalog(kind, q, lim);
+              return { status: 200, data: { ok: true, total: items.length, items } };
+            }
+            if (sub === "chat/history" && req.method === "GET") {
+              return { status: 200, data: { ok: true, online: chatClients.size, world: (chatHistory.world || []).slice(-60) } };
+            }
+            if (sub === "chat/clear" && req.method === "POST") {
+              chatHistory.world = [];
+              chatHistory = pruneChatHistory(chatHistory);
+              mp.saveSharedState(conn, mp.CHAT_SCOPE, "chat_history", chatHistory);
+              admin_engine.appendAuditLog(conn, { action: "chat.clear", category: "chat", summary: "Xóa lịch sử Chat Thế Giới", detail: { channel: "world" } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, world: [] } };
+            }
+            if (sub === "broadcast" && req.method === "POST") {
+              const text = String(body.message || "").trim().slice(0, 400);
+              if (!text) return { status: 400, data: { ok: false, error: "Nội dung loa không được trống" } };
+              const senderName = String(body.senderName || "[Hệ Thống]").trim().slice(0, 40);
+              const msgData = normalizeChatMsgData({
+                ChannelType: 1, Message: text, FromId: "00000000-0000-0000-0000-000000000000",
+                FromName: senderName, Lv: 100, Vip: 15, ServerId: mp.safeInt(body.serverId, 1),
+                ServerName: "Hệ Thống", Time: Math.floor(Date.now() / 1000),
+              });
+              chatHistory.world.push(msgData);
+              chatHistory = pruneChatHistory(chatHistory);
+              mp.saveSharedState(conn, mp.CHAT_SCOPE, "chat_history", chatHistory);
+              const envelope = JSON.stringify({ Code: 0, CommandType: 3, Data: msgData });
+              let sent = 0;
+              for (const [sock] of chatClients.entries()) { wsSend(sock, envelope); sent++; }
+              admin_engine.appendAuditLog(conn, { action: "chat.broadcast", category: "chat", summary: `Phát loa hệ thống: "${text.slice(0, 80)}"`, detail: { senderName, message: text, sentOnline: sent } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, sentOnline: sent, msg: msgData } };
+            }
+            if (sub === "servers" && req.method === "GET") {
+              return { status: 200, data: { ok: true, servers: admin_engine.getAdminServers(conn) } };
+            }
+            if (sub === "servers" && req.method === "POST") {
+              const list = Array.isArray(body) ? body : (body.servers ?? body.list ?? []);
+              const saved = admin_engine.saveAdminServers(conn, list);
+              admin_engine.appendAuditLog(conn, { action: "servers.save", category: "servers", summary: `Cập nhật danh sách máy chủ (${saved.length} máy chủ)`, detail: { count: saved.length } });
+              await flushWrites();
+              return { status: 200, data: { ok: true, servers: saved, pushedOnline: broadcastLiveUpdate(conn, "servers") } };
+            }
+            if (sub === "audit" && req.method === "GET") {
+              const logs = admin_engine.getAuditLogs(conn, {
+                category: parsedUrl.searchParams.get("category") || "",
+                q: parsedUrl.searchParams.get("q") || "",
+                limit: Math.min(200, Math.max(1, Number(parsedUrl.searchParams.get("limit")) || 100)),
+              });
+              return { status: 200, data: { ok: true, logs } };
+            }
+            if (sub === "audit/clear" && req.method === "POST") {
+              const result = admin_engine.clearAuditLogs(conn);
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, logs: [] } };
+            }
+            if (sub === "chat/moderation" && req.method === "GET") {
+              return { status: 200, data: { ok: true, moderation: admin_engine.getChatModeration(conn) } };
+            }
+            if (sub === "chat/moderation" && req.method === "POST") {
+              const moderation = admin_engine.saveChatModeration(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "chat.moderation.save", category: "chat", summary: `Cập nhật lọc chat (${moderation.bannedWords.length} từ cấm)` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, moderation } };
+            }
+            if (sub === "chat/mute" && req.method === "POST") {
+              const result = admin_engine.mutePlayerChat(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "chat.mute", category: "chat", summary: `Cấm chat ${result.entry.playerName}` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, moderation: result.moderation, players: admin_engine.listRealPlayers(conn, "") } };
+            }
+            if (sub === "chat/unmute" && req.method === "POST") {
+              const result = admin_engine.unmutePlayerChat(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "chat.unmute", category: "chat", summary: `Gỡ cấm chat ${result.playerId}` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, moderation: result.moderation, players: admin_engine.listRealPlayers(conn, "") } };
+            }
+            if (sub === "guilds" && req.method === "GET") {
+              return { status: 200, data: { ok: true, guilds: admin_engine.listGuildsAdmin(conn, parsedUrl.searchParams.get("q") || "") } };
+            }
+            if (sub === "guild/rename" && req.method === "POST") {
+              const result = admin_engine.renameGuildAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "guild.rename", category: "guilds", summary: `Đổi tên Công Hội -> ${result.name}` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, guilds: admin_engine.listGuildsAdmin(conn, "") } };
+            }
+            if (sub === "guild/disband" && req.method === "POST") {
+              const result = admin_engine.disbandGuildAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "guild.disband", category: "guilds", summary: `Giải tán Công Hội ${result.name}` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, guilds: admin_engine.listGuildsAdmin(conn, "") } };
+            }
+            if (sub === "rankings" && req.method === "GET") {
+              const kind = parsedUrl.searchParams.get("kind") || "fap";
+              const enumId = Number(parsedUrl.searchParams.get("enumId")) || 81;
+              const serverId = Number(parsedUrl.searchParams.get("serverId")) || 0;
+              const limit = Math.min(200, Math.max(1, Number(parsedUrl.searchParams.get("limit")) || 50));
+              return { status: 200, data: { ok: true, kind, enumId, serverId, rankings: admin_engine.getTopRankingsAdmin(conn, { kind, enumId, serverId, limit }) } };
+            }
+            if (sub === "rankings/reward" && req.method === "POST") {
+              const result = admin_engine.distributeRankRewardsAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "rankings.reward", category: "rewards", summary: `Phát thưởng Top -> ${result.deliveredCount} người chơi` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, pushedOnline: broadcastLiveUpdate(conn, "reward") } };
+            }
+            if (sub === "backup/export" && req.method === "GET") {
+              return { status: 200, data: { ok: true, backup: admin_engine.exportAdminBackup(conn) } };
+            }
+            if (sub === "backup/import" && req.method === "POST") {
+              const payload = body?.backup && typeof body.backup === "object" ? body.backup : body;
+              const result = admin_engine.importAdminBackup(conn, payload);
+              admin_engine.appendAuditLog(conn, { action: "backup.import", category: "backup", summary: `Khôi phục Backup JSON` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, pushedOnline: broadcastLiveUpdate(conn, "sync") } };
+            }
+            if (sub === "charges" && req.method === "GET") {
+              return { status: 200, data: { ok: true, ...admin_engine.getChargeOrdersAdmin(conn, { q: parsedUrl.searchParams.get("q") || "", status: parsedUrl.searchParams.get("status") || "", limit: Math.min(300, Math.max(1, Number(parsedUrl.searchParams.get("limit")) || 100)) }) } };
+            }
+            if (sub === "charges/reconcile" && req.method === "POST") {
+              const result = admin_engine.reconcileChargeOrderAdmin(conn, body);
+              admin_engine.appendAuditLog(conn, { action: "charges.reconcile", category: "charges", summary: `Đối soát đơn nạp ${result.orderId}` });
+              await flushWrites();
+              return { status: 200, data: { ok: true, result, ...admin_engine.getChargeOrdersAdmin(conn, { limit: 100 }) } };
+            }
+            return { status: 404, data: { ok: false, error: `Unknown admin route: ${sub}` } };
+          } catch (adminErr) {
+            return { status: 400, data: { ok: false, error: String(adminErr?.message || adminErr) } };
+          } finally {
+            reqDb.cleanup();
+          }
+        };
+
+        if (idemInfo) {
+          const execPromise = runAdminRoute();
+          adminIdempotencyCache.set(idemInfo.key, {
+            promise: execPromise,
+            response: null,
+            expires: Date.now() + idemInfo.ttlMs,
+          });
+          const resp = await execPromise;
+          if (resp.status >= 400) {
+            adminIdempotencyCache.delete(idemInfo.key);
+          } else {
+            adminIdempotencyCache.set(idemInfo.key, {
+              promise: null,
+              response: resp,
+              expires: Date.now() + idemInfo.ttlMs,
+            });
+            if (adminIdempotencyCache.size > ADMIN_IDEM_MAX_ENTRIES) {
+              pruneAdminIdempotencyCache();
+            }
+          }
+          return sendJson(res, resp.data, resp.status);
+        }
+
+        const resp = await runAdminRoute();
+        return sendJson(res, resp.data, resp.status);
+      }
+
+      const handleSdkHttpRoute = async (action, queryDict, bodyStr) => {
+        if (turso && !tursoHydrated) {
+          if (tursoReadsBlocked) {
+            return sendJson(res, { code: 503, status: -1, msg: "Cơ sở dữ liệu đang bảo trì, vui lòng thử lại sau!" }, 503);
+          }
+          const { statusCode, data } = await handleSdkTursoRequest(turso, action, queryDict, bodyStr);
+          return sendJson(res, data, statusCode);
+        }
+        // Single-instance architecture: once tursoHydrated === true, RAM SQLite has 100% of Turso.
+        // Never query Turso on login/exists/register (eliminates unindexed full-table scans on Turso).
+        const reqDb = makeRequestDb(db.getConnection());
+        try {
+          const { statusCode, data } = await handleSdkRequest(reqDb.dbManager, action, queryDict, bodyStr);
+          if (action === "exists") {
+            reqDb.flushWritesAsync();
+          } else {
+            await reqDb.flushWritesFast(2000);
+          }
+          return sendJson(res, data, statusCode);
+        } finally {
+          reqDb.cleanup();
+        }
+      };
+
+      const handleServerlistHttpRoute = async (queryDict, bodyStr) => {
+        const origin = resolveRequestOrigin(req, fallbackOrigin);
+        if (turso && !tursoHydrated) {
+          if (tursoReadsBlocked) {
+            return sendJson(res, { Status: -1, Code: 503, Message: "Cơ sở dữ liệu đang bảo trì, vui lòng thử lại sau!" }, 503);
+          }
+          const { statusCode, data } = await handleServerlistTursoRequest(turso, bodyStr, origin, queryDict);
+          return sendJson(res, data, statusCode);
+        }
+        const { statusCode, data } = handleServerlistRequest(db, bodyStr, origin, queryDict);
+        return sendJson(res, data, statusCode);
+      };
+
+      if (req.method === "POST") {
+        const bodyStr = await readBody(req);
+
+        if (
+          pathLower === "/api/rpc" ||
+          pathLower === "/client.aspx" ||
+          pathLower.endsWith("/client.aspx")
+        ) {
+          if (turso && !tursoHydrated) {
+            return sendJson(
+              res,
+              { Status: -1, Code: 503, Message: "Máy chủ đang đồng bộ dữ liệu, vui lòng thử lại sau vài giây!" },
+              503
+            );
+          }
+          let isLoginRpc = false;
+          if (bodyStr) {
+            try {
+              const peek = JSON.parse(bodyStr);
+              const rpcKey = `${peek?.ModuleName || ""}.${peek?.MethodName || ""}`.toLowerCase();
+              if (["player.login", "player.login_fortest", "player.login_for_test"].includes(rpcKey)) {
+                isLoginRpc = true;
+              }
+            } catch {
+              // ignore non-JSON body here; handleRpcRequest reports cleanly
+            }
+          }
+          const baseConn = db.getConnection();
+          const reqDb = makeRequestDb(baseConn);
+          try {
+            if (typeof baseConn.begin === "function") baseConn.begin();
+            const { statusCode, data } = handleRpcRequest(reqDb.conn, bodyStr);
+            if (typeof baseConn.commit === "function") baseConn.commit();
+            if (isLoginRpc) {
+              await reqDb.flushWritesFast(3000);
+            } else {
+              reqDb.flushWritesAsync();
+            }
+            return sendJson(res, data, statusCode);
+          } catch (rpcErr) {
+            if (typeof baseConn.rollback === "function") baseConn.rollback();
+            throw rpcErr;
+          } finally {
+            reqDb.cleanup();
+          }
+        }
+
+        if (pathLower.startsWith("/api/sdk/") || pathLower.startsWith("/sdk/")) {
+          const parts = pathLower.split("/").filter(Boolean);
+          const action = parts[parts.length - 1] || "";
+          return await handleSdkHttpRoute(action, queryToDict(parsedUrl.searchParams), bodyStr);
+        }
+
+        if (
+          pathLower === "/api/serverlist" ||
+          pathLower === "/api/serverlist_client.ashx" ||
+          pathLower.endsWith("serverlist_client.ashx") ||
+          pathLower.startsWith("/quicksdkserverlist")
+        ) {
+          return await handleServerlistHttpRoute(queryToDict(parsedUrl.searchParams), bodyStr);
+        }
+      }
+
+      if (req.method === "GET") {
+        if (pathLower === "/api/health") {
+          return sendJson(res, {
+            ok: true,
+            db: turso ? (tursoHydrated ? "sqlite+turso-sync" : "sqlite-hydrating") : "sqlite",
+            tursoHydrated: Boolean(!turso || tursoHydrated),
+            ...(tursoLastError ? { tursoError: tursoLastError } : {}),
+            version: APP_VERSION,
+          });
+        }
+
+        if (pathLower === "/api/live-sync") {
+          const payload = admin_engine.getLiveSyncPayload(db.getConnection(), "poll");
+          return sendJson(res, { ok: true, ...payload });
+        }
+
+        if (
+          pathLower === "/api/serverlist" ||
+          pathLower === "/api/serverlist_client.ashx" ||
+          pathLower.endsWith("serverlist_client.ashx") ||
+          pathLower.startsWith("/quicksdkserverlist")
+        ) {
+          return await handleServerlistHttpRoute(queryToDict(parsedUrl.searchParams), "");
+        }
+
+        if (pathLower.startsWith("/api/sdk/") || pathLower.startsWith("/sdk/")) {
+          const parts = pathLower.split("/").filter(Boolean);
+          const action = parts[parts.length - 1] || "";
+          return await handleSdkHttpRoute(action, queryToDict(parsedUrl.searchParams), "");
+        }
+
+        return handleStatic(req, res, urlPath);
+      }
+
+      res.writeHead(404, corsHeaders());
+      res.end("Not Found");
+    } catch (err) {
+      console.error("[server.js] Error handling request:", err);
+      sendJson(res, { Status: -1, Msg: String(err?.message || err), Message: String(err?.message || err) }, 500);
+    }
+  });
+
+  // Native WebSocket upgrade handler for /api/chat, /chat, /api/goddomain, /api/socket, /api/ws, /ws
+  server.on("upgrade", (req, socket) => {
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const pathLower = parsedUrl.pathname.toLowerCase();
+    const isWs =
+      pathLower === "/api/chat" ||
+      pathLower === "/chat" ||
+      pathLower === "/api/goddomain" ||
+      pathLower === "/api/socket" ||
+      pathLower === "/api/ws" ||
+      pathLower === "/ws";
+    const key = req.headers["sec-websocket-key"];
+    if (!isWs || !key) {
+      socket.destroy();
+      return;
+    }
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+
+    const meta = {
+      playerId: "",
+      sessionId: "",
+      name: "Chiến Binh",
+      unionId: "",
+      serverId: 1,
+      lv: 1,
+      vip: 0,
+      extraMsg: "",
+      isGodDomain: pathLower.includes("goddomain") || pathLower.includes("socket") || pathLower.includes("ws"),
+    };
+    chatClients.set(socket, meta);
+    let rxBuf = Buffer.alloc(0);
+
+    socket.on("data", async (chunk) => {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      const { frames, remaining } = wsDecodeFrames(rxBuf);
+      rxBuf = remaining;
+      for (const frame of frames) {
+        if (frame.opcode === 0x08) {
+          chatClients.delete(socket);
+          try { socket.end(); } catch {}
+          return;
+        }
+        if (frame.opcode === 0x09) {
+          try { socket.write(wsEncodePongFrame(frame.payload)); } catch {}
+          continue;
+        }
+        if (frame.opcode !== 0x01) continue;
+        const raw = frame.payload.toString("utf8").trim();
+        if (!raw) continue;
+        let packet;
+        try { packet = JSON.parse(raw); } catch { continue; }
+        if (!packet || typeof packet !== "object") continue;
+
+        if (packet.ModuleName && packet.MethodName) {
+          const modName = String(packet.ModuleName);
+          const methName = String(packet.MethodName);
+          const modLower = modName.toLowerCase();
+          const methLower = methName.toLowerCase();
+          const params = Array.isArray(packet.Parameters) ? packet.Parameters : (Array.isArray(packet.Data) ? packet.Data : []);
+          const msgId = packet.Id ?? packet.Tag ?? packet.MessageId ?? 0;
+          if (modLower === "player" && methLower === "login") {
+            meta.isGodDomain = true;
+            const loginSess = String(packet.Session || packet.SessionId || params[1] || "").trim();
+            const loginPid = String(params[0] || packet.PlayerId || meta.playerId || "").trim();
+            if (loginSess) {
+              const sConn = db.getConnection();
+              try {
+                const sRow = sConn.execute("SELECT player_id FROM sessions WHERE session_id = ? LIMIT 1", [loginSess]).fetchone();
+                if (sRow && sRow.player_id) {
+                  meta.sessionId = loginSess;
+                  meta.playerId = String(sRow.player_id);
+                }
+              } finally {
+                sConn.close();
+              }
+            } else if (loginPid) {
+              meta.playerId = loginPid;
+            }
+            wsSend(socket, { Code: 0, Status: 0, Id: msgId, ModuleName: modName, MethodName: methName, Data: { PlayerId: meta.playerId, TimeTick: Math.floor(Date.now() / 1000) }, Value: { PlayerId: meta.playerId } });
+            continue;
+          }
+          if (modLower === "player" && methLower === "beat") {
+            const ts = Math.floor(Date.now() / 1000);
+            wsSend(socket, { Code: 0, Status: 0, Id: msgId, ModuleName: modName, MethodName: methName, Data: { TimeTick: ts }, Value: { TimeTick: ts } });
+            continue;
+          }
+          const reqDb = makeRequestDb(db.getConnection());
+          try {
+            const rpcOut = handleRpcRequest(reqDb.conn, {
+              ModuleName: modName, MethodName: methName, Data: params,
+              PlayerId: String(packet.PlayerId || meta.playerId || ""),
+              Session: String(packet.Session || packet.SessionId || meta.sessionId || ""),
+            });
+            reqDb.flushWritesAsync();
+            const rpcData = rpcOut?.data || { Status: 0, Value: {} };
+            wsSend(socket, { ...rpcData, Code: Number(rpcData.Status ?? 0), Data: rpcData.Value ?? {}, Id: msgId, ModuleName: modName, MethodName: methName });
+          } catch (e) {
+            wsSend(socket, { Code: -1, Status: -1, Msg: String(e?.message || "Socket RPC Error"), Id: msgId, ModuleName: modName, MethodName: methName });
+          } finally {
+            reqDb.cleanup();
+          }
+          continue;
+        }
+
+        const cmd = mp.safeInt(packet.CommandType ?? packet.cmd, 0);
+        const data = packet.Data || packet.data || {};
+        if (cmd === 1) {
+          meta.playerId = String(data.PlayerId || data.Id || meta.playerId || "");
+          meta.name = String(data.Name || data.PlayerName || meta.name || "Chiến Binh");
+          meta.unionId = String(data.UnionId || "");
+          meta.serverId = mp.safeInt(data.ServerId, 1);
+          meta.lv = mp.safeInt(data.Lv, 1);
+          meta.vip = mp.safeInt(data.Vip, 0);
+          meta.extraMsg = String(data.ExtraMsg || "");
+          const histMsgs = [...(chatHistory.world || [])];
+          if (meta.unionId && Array.isArray(chatHistory.guild[meta.unionId])) histMsgs.push(...chatHistory.guild[meta.unionId]);
+          if (meta.playerId && Array.isArray(chatHistory.private[meta.playerId])) histMsgs.push(...chatHistory.private[meta.playerId]);
+          wsSend(socket, { Code: 0, CommandType: 1, Data: { OnlineCount: chatClients.size, History: histMsgs } });
+        } else if (cmd === 3) {
+          const msgData = normalizeChatMsgData({
+            ...data,
+            FromId: data.FromId || meta.playerId,
+            FromName: data.FromName || meta.name,
+            UnionId: data.UnionId || meta.unionId,
+            Lv: data.Lv ?? meta.lv,
+            Vip: data.Vip ?? meta.vip,
+            ExtraMsg: data.ExtraMsg || meta.extraMsg,
+          });
+          const reqDb = makeRequestDb(db.getConnection());
+          try {
+            const check = admin_engine.checkChatAllowed(reqDb.conn, msgData.FromId, msgData.Message);
+            if (!check.allowed) {
+              wsSend(socket, { Code: -1, CommandType: 3, Message: check.reason || "Tin nhắn bị chặn!" });
+              continue;
+            }
+            if (check.filtered) msgData.Message = check.filteredMessage;
+            const ch = mp.safeInt(msgData.ChannelType, 1);
+            if (ch === 1) chatHistory.world.push(msgData);
+            else if (ch === 2 && msgData.UnionId) {
+              chatHistory.guild[msgData.UnionId] = chatHistory.guild[msgData.UnionId] || [];
+              chatHistory.guild[msgData.UnionId].push(msgData);
+            } else if (ch === 3) {
+              for (const pid of [msgData.FromId, msgData.ToPlayerId].filter(Boolean)) {
+                chatHistory.private[pid] = chatHistory.private[pid] || [];
+                chatHistory.private[pid].push(msgData);
+              }
+            }
+            chatHistory = pruneChatHistory(chatHistory);
+            mp.saveSharedState(reqDb.conn, mp.CHAT_SCOPE, "chat_history", chatHistory);
+            reqDb.flushWritesAsync();
+          } finally {
+            reqDb.cleanup();
+          }
+          const envelope = JSON.stringify({ Code: 0, CommandType: 3, Data: msgData });
+          for (const [sock, targetMeta] of chatClients.entries()) {
+            const ch = mp.safeInt(msgData.ChannelType, 1);
+            if (ch === 1) wsSend(sock, envelope);
+            else if (ch === 2 && targetMeta.unionId && targetMeta.unionId === msgData.UnionId) wsSend(sock, envelope);
+            else if (ch === 3 && (targetMeta.playerId === msgData.FromId || targetMeta.playerId === msgData.ToPlayerId)) wsSend(sock, envelope);
+          }
+        }
+      }
+    });
+
+    socket.on("close", () => chatClients.delete(socket));
+    socket.on("error", () => chatClients.delete(socket));
+  });
+
+  let shuttingDown = false;
+  async function gracefulShutdown(sig) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[InuYasha Web JS] Received ${sig}, flushing pending Turso writes...`);
+    try {
+      if (activeAdminFlushes.size > 0) {
+        await Promise.allSettled([...activeAdminFlushes]);
+      }
+      if (tursoFlushTimer) {
+        clearTimeout(tursoFlushTimer);
+        tursoFlushTimer = null;
+      }
+      await drainTursoQueue();
+    } catch {}
+    process.exit(0);
+  }
+  process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+  process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
+
+  // Match/exceed Render & Cloudflare reverse-proxy keep-alive (60s) so Node.js never closes
+  // a pooled socket at 5s while Render is sending a request (eliminates net::ERR_CONNECTION_CLOSED).
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
+  server.listen(opts.port, bindHost, () => {
+    console.log(`[InuYasha Web JS] Server listening on ${bindHost}:${opts.port} (DB: ${opts.db})`);
+    if (bindHost === "0.0.0.0" || bindHost === "::" || bindHost === "") {
+      console.log(`  - Local:     http://127.0.0.1:${opts.port}/`);
+      if (tailscaleIps.length > 0) {
+        for (const ip of tailscaleIps) {
+          console.log(`  - Tailscale: http://${ip}:${opts.port}/`);
+        }
+      } else {
+        console.log("  - Tailscale: (not detected)");
+      }
+      const lanIp = detectLanIp();
+      if (lanIp) {
+        console.log(`  - LAN:       http://${lanIp}:${opts.port}/`);
+      }
+    } else {
+      console.log(`  - URL:       http://${bindHost}:${opts.port}/`);
+    }
+  });
+}
+
+main().catch((err) => {
+  console.error("[server.js] Fatal startup error:", err);
+  process.exit(1);
+});

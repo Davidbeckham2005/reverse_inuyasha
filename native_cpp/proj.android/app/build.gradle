@@ -1,0 +1,113 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace "com.inuyasha.nativecpp"
+    compileSdk 35
+    ndkVersion "26.3.11579264"
+
+    defaultConfig {
+        applicationId "com.inuyasha.nativecpp"
+        minSdk 21
+        targetSdk 35
+        versionCode 132
+        versionName "1.3.2"
+
+        ndk {
+            def abiRaw = project.hasProperty('PROP_APP_ABI')
+                    ? project.property('PROP_APP_ABI').toString()
+                    : 'arm64-v8a,armeabi-v7a'
+            def abis = abiRaw.split('[,:]').collect { it.trim() }.findAll { !it.isEmpty() }
+            abiFilters(*abis)
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags "-std=c++20 -frtti -fexceptions -fsigned-char"
+                def cmakeArgs = [
+                        "-DANDROID_STL=c++_shared",
+                        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                        "-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384",
+                        "-D_AX_ANDROID_PROJECT_DIR=${projectDir}",
+                        "-DAX_ENABLE_EXT_LUA=ON",
+                        "-DAX_ENABLE_EXT_SPINE=OFF",
+                        "-DAX_ENABLE_EXT_FAIRYGUI=OFF",
+                        "-DAX_ENABLE_EXT_DRAGONBONES=OFF",
+                        "-DAX_ENABLE_EXT_GUI=ON",
+                        "-DAX_ENABLE_EXT_COCOSTUDIO=ON",
+                        "-DAX_BUILD_TESTS=OFF"
+                ]
+                def axRootEnv = System.getenv('AX_ROOT')
+                if (axRootEnv != null && !axRootEnv.trim().isEmpty()) {
+                    cmakeArgs.add("-DAX_ROOT=${axRootEnv}")
+                }
+                arguments(*cmakeArgs)
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            debuggable true
+            minifyEnabled false
+            shrinkResources false
+        }
+        release {
+            debuggable false
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "../../CMakeLists.txt"
+            version "3.31.6"
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = ['res']
+            assets.srcDirs = ['../../Content', 'build/runtime']
+        }
+    }
+
+    packaging {
+        jniLibs {
+            pickFirsts += ['**/libc++_shared.so', '**/libaxmol.so']
+        }
+    }
+
+    androidResources {
+        noCompress += ['mp3', 'ogg', 'wav', 'mp4', 'ttf', 'ttc']
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Ensure CMake compiles axslc shaders into build/runtime/axslc BEFORE Gradle merges APK assets
+project.afterEvaluate {
+    tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.configureEach { mergeTask ->
+        def variantName = mergeTask.name.substring('merge'.length(), mergeTask.name.length() - 'Assets'.length())
+        def nativeTask = tasks.findByName("externalNativeBuild${variantName}")
+        if (nativeTask != null) {
+            mergeTask.dependsOn(nativeTask)
+        }
+    }
+}
+
+dependencies {
+    if (findProject(':libaxmol') != null) {
+        implementation project(':libaxmol')
+    }
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "androidx.annotation:annotation:1.8.0"
+}

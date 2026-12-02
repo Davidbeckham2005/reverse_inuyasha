@@ -1,0 +1,640 @@
+name: Build Pure C++ Native Client (Windows EXE, Android APK, iOS IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Target OS platforms to build (all, windows, android, ios)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - android
+          - ios
+      axmol_ref:
+        description: "Axmol 2.x branch or release tag"
+        required: false
+        default: "release/2.x"
+        type: string
+      android_abi:
+        description: "Android ABIs (comma-separated, e.g. arm64-v8a,armeabi-v7a)"
+        required: false
+        default: "arm64-v8a,armeabi-v7a"
+        type: string
+      android_build_type:
+        description: "Android Gradle build variant (release or debug)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+  push:
+    tags:
+      - "cpp-v*"
+
+env:
+  AXMOL_REPO: "https://github.com/axmolengine/axmol.git"
+  AXMOL_REF: ${{ inputs.axmol_ref || 'release/2.x' }}
+
+jobs:
+  # ============================================================================
+  # 1. Windows Pure C++ Native Client (Win32 x64 .exe + DLLs + Content/ ZIP)
+  # ============================================================================
+  build-cpp-windows:
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'windows' }}
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Hydrate native C++ assets (raw Lua + res + app_manifest.json)
+        shell: pwsh
+        run: |
+          node native_cpp/scripts/prepare_cpp_assets.mjs --out native_cpp/Content --hydrate-remote
+          $required = @(
+            "native_cpp/Content/src_override/main.lua",
+            "native_cpp/Content/src_override/native_boot_compat.lua",
+            "native_cpp/Content/src_override/cocos/init.lua",
+            "native_cpp/Content/src/Data/ServerInfo.lua",
+            "native_cpp/Content/src/Data/NetworkResData.lua",
+            "native_cpp/Content/src/Data/CalcPrefData.lua",
+            "native_cpp/Content/src/game.lua",
+            "native_cpp/Content/res/UTMCAFETA.ttf",
+            "native_cpp/Content/app_manifest.json"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required native asset: $f" }
+          }
+
+      - name: Cache Axmol 2.x engine & prebuilt dependencies
+        id: cache-axmol-win
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/axmol
+          key: axmol-win-x64-${{ env.AXMOL_REF }}-v1
+          restore-keys: |
+            axmol-win-x64-${{ env.AXMOL_REF }}-
+
+      - name: Checkout & bootstrap Axmol 2.x (Windows)
+        shell: pwsh
+        run: |
+          $axRoot = Join-Path $env:RUNNER_TEMP "axmol"
+          if (-not (Test-Path (Join-Path $axRoot "core/CMakeLists.txt"))) {
+            git clone --depth 1 --branch "$env:AXMOL_REF" "$env:AXMOL_REPO" "$axRoot"
+          }
+          Push-Location "$axRoot"
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          ./setup.ps1
+          Pop-Location
+          "AX_ROOT=$axRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Configure & build InuYasha (Win32 Release x64)
+        shell: pwsh
+        run: |
+          cmake -S native_cpp -B native_cpp/build_win32 `
+            -G "Visual Studio 17 2022" -A x64 `
+            -DAX_ROOT="$env:AX_ROOT" `
+            -DAX_ENABLE_EXT_LUA=ON `
+            -DAX_ENABLE_EXT_SPINE=OFF `
+            -DAX_ENABLE_EXT_FAIRYGUI=OFF `
+            -DAX_ENABLE_EXT_DRAGONBONES=OFF `
+            -DAX_ENABLE_EXT_GUI=ON `
+            -DAX_ENABLE_EXT_COCOSTUDIO=ON `
+            -DAX_BUILD_TESTS=OFF
+          cmake --build native_cpp/build_win32 --config Release --target InuYasha --parallel
+
+      - name: Package Windows Installer (Setup.exe) and Portable ZIP
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "native_cpp/build_win32" -Recurse -Filter "InuYasha.exe" |
+            Where-Object { $_.FullName -match "Release" } |
+            Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path "native_cpp/build_win32" -Recurse -Filter "InuYasha.exe" | Select-Object -First 1
+          }
+          if (-not $exe) { throw "InuYasha.exe not found under native_cpp/build_win32" }
+
+          $binDir = $exe.Directory.FullName
+          $contentDst = Join-Path $binDir "Content"
+          if (-not (Test-Path (Join-Path $contentDst "src_override/main.lua"))) {
+            Copy-Item -Path "native_cpp/Content" -Destination $contentDst -Recurse -Force
+          }
+
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist_native_cpp/windows"
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "InuYasha-Windows"
+          if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          Copy-Item -Path (Join-Path $binDir "*") -Destination $stageDir -Recurse -Force
+
+          # Bundle Visual C++ 2022 x64 runtime DLLs so fresh Windows PCs launch without needing VC++ Redistributable
+          $vsRedistDirs = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+          if ($vsRedistDirs -and $vsRedistDirs.Count -gt 0) {
+            $crtDir = $vsRedistDirs[0].FullName
+            Write-Host "Bundling MSVC CRT DLLs from $crtDir"
+            Copy-Item -Path (Join-Path $crtDir "*.dll") -Destination $stageDir -Force
+          }
+
+          # Collect all runtime x64 DLLs produced in build_win32 or shipped in Axmol thirdparty/prebuilt
+          $dumpbin = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found to verify Windows DLL dependencies" }
+
+          # Pre-index all candidate x64 DLLs from build_win32 and AX_ROOT (prefer Release & x64)
+          $searchRoots = @("native_cpp/build_win32", $env:AX_ROOT) | Where-Object { $_ -and (Test-Path $_) }
+          $dllCandidates = @{}
+          foreach ($root in $searchRoots) {
+            Get-ChildItem -Path $root -Recurse -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
+              $full = $_.FullName
+              # Skip non-x64 / wrong-arch prebuilt DLLs
+              if ($full -match "(?i)[\\/](x86|win32|arm|arm64|android|ios|macos|linux)[\\/]" -and $full -notmatch "(?i)[\\/](x64|win64|amd64)[\\/]") {
+                return
+              }
+              $key = $_.Name.ToLowerInvariant()
+              $score = 0
+              if ($full -match "(?i)build_win32") { $score += 100 }
+              if ($full -match "(?i)[\\/]Release[\\/]") { $score += 50 }
+              if ($full -match "(?i)[\\/](x64|amd64)[\\/]") { $score += 30 }
+              if ($full -match "(?i)[\\/]Debug[\\/]") { $score -= 40 }
+              if (-not $dllCandidates.ContainsKey($key) -or $score -gt $dllCandidates[$key].Score) {
+                $dllCandidates[$key] = [PSCustomObject]@{ Path = $full; Score = $score }
+              }
+            }
+          }
+
+          # Explicitly bundle dynamically-loaded ANGLE (OpenGL ES -> D3D11) DLLs required by GLFW/Axmol on Windows.
+          # GLFW loads libEGL.dll at runtime via LoadLibraryW (not in static PE imports), so dumpbin alone misses them!
+          $dynamicAngleDlls = @("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll")
+          foreach ($angleDll in $dynamicAngleDlls) {
+            $dstAngle = Join-Path $stageDir $angleDll
+            if (-not (Test-Path $dstAngle)) {
+              $key = $angleDll.ToLowerInvariant()
+              if ($dllCandidates.ContainsKey($key)) {
+                Write-Host "  + Bundling dynamic ANGLE DLL: $angleDll <- $($dllCandidates[$key].Path)"
+                Copy-Item -Path $dllCandidates[$key].Path -Destination $dstAngle -Force
+              } elseif ($key -eq "d3dcompiler_47.dll") {
+                $sdkD3d = Get-ChildItem -Path "C:\Program Files (x86)\Windows Kits\10\Redist\D3D\x64\d3dcompiler_47.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($sdkD3d) {
+                  Write-Host "  + Bundling dynamic ANGLE DLL: $angleDll <- $($sdkD3d.FullName)"
+                  Copy-Item -Path $sdkD3d.FullName -Destination $dstAngle -Force
+                }
+              }
+            }
+          }
+
+          # Recursively resolve ALL non-Windows DLL dependencies using dumpbin /DEPENDENTS
+          $systemDllExact = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          @(
+            "kernel32.dll","user32.dll","gdi32.dll","winspool.drv","comdlg32.dll","advapi32.dll",
+            "shell32.dll","ole32.dll","oleaut32.dll","uuid.dll","odbc32.dll","odbccp32.dll",
+            "ws2_32.dll","wsock32.dll","winhttp.dll","winmm.dll","crypt32.dll","bcrypt.dll",
+            "ncrypt.dll","secur32.dll","shlwapi.dll","version.dll","imm32.dll","iphlpapi.dll",
+            "opengl32.dll","glu32.dll","dxgi.dll","d3d11.dll","d3d12.dll","d3d9.dll",
+            "dwmapi.dll","uxtheme.dll","setupapi.dll","cfgmgr32.dll","hid.dll","xinput1_4.dll",
+            "xinput9_1_0.dll","avrt.dll","mfplat.dll","mfreadwrite.dll","mfuuid.dll","propsys.dll",
+            "ntdll.dll","msvcrt.dll","ucrtbase.dll","rpcrt4.dll","dbghelp.dll","psapi.dll",
+            "powrprof.dll","netapi32.dll","userenv.dll","wldap32.dll","normaliz.dll","dnsapi.dll",
+            "comctl32.dll","msimg32.dll","usp10.dll","dwrite.dll","d2d1.dll","windowscodecs.dll"
+          ) | ForEach-Object { [void]$systemDllExact.Add($_) }
+
+          $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $queue.Enqueue((Join-Path $stageDir "InuYasha.exe"))
+          foreach ($angleDll in @("libEGL.dll", "libGLESv2.dll")) {
+            $p = Join-Path $stageDir $angleDll
+            if (Test-Path $p) { $queue.Enqueue($p) }
+          }
+          $missingDlls = [System.Collections.Generic.List[string]]::new()
+
+          while ($queue.Count -gt 0) {
+            $bin = $queue.Dequeue()
+            if (-not $visited.Add($bin)) { continue }
+            $out = & $dumpbin.FullName /NOLOGO /DEPENDENTS $bin
+            foreach ($line in $out) {
+              if ($line -match "^\s+([A-Za-z0-9._+-]+\.dll)\s*$") {
+                $dep = $Matches[1]
+                $depLower = $dep.ToLowerInvariant()
+                if ($systemDllExact.Contains($dep) -or $depLower.StartsWith("api-ms-win-") -or $depLower.StartsWith("ext-ms-win-")) {
+                  continue
+                }
+                $stagedPath = Join-Path $stageDir $dep
+                if (-not (Test-Path $stagedPath)) {
+                  if ($dllCandidates.ContainsKey($depLower)) {
+                    $srcDll = $dllCandidates[$depLower].Path
+                    Write-Host "  + Bundling required DLL: $dep <- $srcDll"
+                    Copy-Item -Path $srcDll -Destination $stagedPath -Force
+                  } elseif (Test-Path (Join-Path "C:\Windows\System32" $dep)) {
+                    # Only treat real OS DLLs in System32 as system (never skip missing 3rd-party DLLs)
+                    continue
+                  } else {
+                    if (-not $missingDlls.Contains($dep)) { $missingDlls.Add($dep) }
+                    continue
+                  }
+                }
+                $queue.Enqueue($stagedPath)
+              }
+            }
+          }
+
+          if ($missingDlls.Count -gt 0) {
+            throw "FATAL: Missing required Windows runtime DLLs: $($missingDlls -join ', ')"
+          }
+
+          # Verify staged files & critical runtime DLLs (including dynamic ANGLE EGL/GLESv2)
+          foreach ($chk in @(
+            "InuYasha.exe",
+            "libEGL.dll",
+            "libGLESv2.dll",
+            "d3dcompiler_47.dll",
+            "plainlua.dll",
+            "zlib1.dll",
+            "OpenAL32.dll",
+            "libcrypto-3-x64.dll",
+            "libssl-3-x64.dll",
+            "Content\src_override\main.lua",
+            "Content\src_override\cocos\init.lua",
+            "Content\src\Data\ServerInfo.lua",
+            "Content\src\game.lua"
+          )) {
+            if (-not (Test-Path (Join-Path $stageDir $chk))) { throw "Windows stage missing $chk" }
+          }
+          Write-Host "All Windows DLL dependencies (including ANGLE libEGL/libGLESv2) verified OK! Staged DLLs:"
+          Get-ChildItem -Path $stageDir -Filter "*.dll" | Format-Table Name, Length
+
+          # 1. Portable ZIP (extract and run InuYasha.exe)
+          $zipPath = Join-Path $distDir "InuYasha-Windows-Portable.zip"
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          # 2. Real Windows Setup Wizard Installer (.exe) via Inno Setup 6
+          $iscc = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup ISCC.exe not found" }
+
+          & $iscc "/DStageDir=$stageDir" "/DOutDir=$distDir" "/DAppVersion=1.3.1" "native_cpp\proj.win32\installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+
+          $setupExe = Join-Path $distDir "InuYasha-Windows-Setup.exe"
+          if (-not (Test-Path $setupExe)) { throw "InuYasha-Windows-Setup.exe was not generated" }
+          Get-ChildItem -Path $distDir | Format-Table Name, Length
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: InuYasha-Windows
+          path: |
+            dist_native_cpp/windows/InuYasha-Windows-Setup.exe
+            dist_native_cpp/windows/InuYasha-Windows-Portable.zip
+          retention-days: 30
+
+  # ============================================================================
+  # 2. Android Pure C++ Native Client (NDK + Gradle -> InuYasha-Cpp-Android.apk)
+  # ============================================================================
+  build-cpp-android:
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Prepare Android SDK, CMake 3.31.6, and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "cmake;3.31.6" \
+            "ndk;26.3.11579264"
+          NDK_ROOT="$SDK_ROOT/ndk/26.3.11579264"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Hydrate native C++ assets (raw Lua + res + app_manifest.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node native_cpp/scripts/prepare_cpp_assets.mjs --out native_cpp/Content --hydrate-remote
+          for f in \
+            native_cpp/Content/src_override/main.lua \
+            native_cpp/Content/src_override/native_boot_compat.lua \
+            native_cpp/Content/src_override/cocos/init.lua \
+            native_cpp/Content/src/Data/ServerInfo.lua \
+            native_cpp/Content/src/Data/NetworkResData.lua \
+            native_cpp/Content/src/Data/CalcPrefData.lua \
+            native_cpp/Content/src/game.lua \
+            native_cpp/Content/res/UTMCAFETA.ttf \
+            native_cpp/Content/app_manifest.json; do
+            test -f "$f" || { echo "Missing required native asset: $f" >&2; exit 1; }
+          done
+
+      - name: Cache Axmol 2.x engine & prebuilt dependencies
+        id: cache-axmol-android
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/axmol
+          key: axmol-android-${{ env.AXMOL_REF }}-v1
+          restore-keys: |
+            axmol-android-${{ env.AXMOL_REF }}-
+
+      - name: Checkout & bootstrap Axmol 2.x (Android)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AX_DIR="${RUNNER_TEMP}/axmol"
+          if [ ! -f "${AX_DIR}/core/CMakeLists.txt" ]; then
+            git clone --depth 1 --branch "${AXMOL_REF}" "${AXMOL_REPO}" "${AX_DIR}"
+          fi
+          pushd "${AX_DIR}"
+          pwsh -NoProfile -File ./setup.ps1 -p android || pwsh -NoProfile -File ./setup.ps1
+          popd
+          echo "AX_ROOT=${AX_DIR}" >> "$GITHUB_ENV"
+
+      - name: Build Android C++ APK via Gradle + NDK CMake
+        working-directory: native_cpp/proj.android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ABI_LIST="${{ inputs.android_abi || 'arm64-v8a,armeabi-v7a' }}"
+          VARIANT="${{ inputs.android_build_type || 'release' }}"
+          GRADLE_CMD="gradle"
+          if [ -x "./gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          fi
+
+          if [ "$VARIANT" = "debug" ]; then
+            "$GRADLE_CMD" assembleDebug \
+              -PPROP_APP_ABI="$ABI_LIST" \
+              --no-daemon --stacktrace
+            RAW_APK="app/build/outputs/apk/debug/app-debug.apk"
+          else
+            "$GRADLE_CMD" assembleRelease \
+              -PPROP_APP_ABI="$ABI_LIST" \
+              --no-daemon --stacktrace
+            RAW_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          fi
+
+          test -n "$RAW_APK" && test -f "$RAW_APK"
+          mkdir -p "$GITHUB_WORKSPACE/dist_native_cpp/android"
+          OUT_APK="$GITHUB_WORKSPACE/dist_native_cpp/android/InuYasha-Android.apk"
+
+          # Align & sign APK with v1+v2+v3 schemes and verify contents
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          KEYSTORE="${RUNNER_TEMP}/inuyasha-sideload.jks"
+          if [ ! -f "$KEYSTORE" ]; then
+            keytool -genkey -v -keystore "$KEYSTORE" \
+              -storepass android -alias inuyasha -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=InuYasha,O=InuYasha,C=VN"
+          fi
+          ALIGNED_APK="${RUNNER_TEMP}/inuyasha-aligned.apk"
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks "$KEYSTORE" \
+            --ks-key-alias inuyasha \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+
+          # Verify critical native .so, axmol_android_app_init symbol, axslc shaders, & Lua assets are in APK
+          # (Write listing to a file instead of `echo | grep -q` to avoid SIGPIPE under `set -o pipefail`)
+          APK_LIST_FILE="${RUNNER_TEMP}/apk_contents.txt"
+          unzip -l "$OUT_APK" > "$APK_LIST_FILE"
+          for entry in \
+            "lib/arm64-v8a/libInuYasha.so" \
+            "lib/arm64-v8a/libc++_shared.so" \
+            "assets/axslc/" \
+            "assets/src_override/main.lua" \
+            "assets/src_override/cocos/init.lua" \
+            "assets/src/Data/ServerInfo.lua" \
+            "assets/src/Data/NetworkResData.lua" \
+            "assets/src/game.lua" \
+            "assets/res/UTMCAFETA.ttf"; do
+            grep -Fq "$entry" "$APK_LIST_FILE" || { echo "APK MISSING CRITICAL ENTRY: $entry" >&2; exit 1; }
+          done
+
+          # Verify libInuYasha.so defines axmol_android_app_init (weak symbol in Axmol; if missing, instant SIGSEGV!)
+          TMP_SO="${RUNNER_TEMP}/libInuYasha.so"
+          unzip -p "$OUT_APK" "lib/arm64-v8a/libInuYasha.so" > "$TMP_SO"
+          LLVM_NM="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$LLVM_NM" -D "$TMP_SO" | grep -E " T .*axmol_android_app_init" || {
+            echo "FATAL: libInuYasha.so does NOT define axmol_android_app_init!" >&2
+            exit 1
+          }
+          echo "Android APK integrity (axmol_android_app_init + axslc shaders + Lua) verified OK!"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InuYasha-Android
+          path: dist_native_cpp/android/InuYasha-Android.apk
+          retention-days: 30
+
+  # ============================================================================
+  # 3. iOS Pure C++ Native Client (macOS 15 + Xcode -> InuYasha-Cpp-iOS-Unsigned.ipa)
+  # ============================================================================
+  build-cpp-ios:
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'ios' }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Hydrate native C++ assets (raw Lua + res + app_manifest.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node native_cpp/scripts/prepare_cpp_assets.mjs --out native_cpp/Content --hydrate-remote
+          for f in \
+            native_cpp/Content/src_override/main.lua \
+            native_cpp/Content/src_override/native_boot_compat.lua \
+            native_cpp/Content/src_override/cocos/init.lua \
+            native_cpp/Content/src/Data/ServerInfo.lua \
+            native_cpp/Content/src/Data/NetworkResData.lua \
+            native_cpp/Content/src/Data/CalcPrefData.lua \
+            native_cpp/Content/src/game.lua \
+            native_cpp/Content/res/UTMCAFETA.ttf \
+            native_cpp/Content/app_manifest.json; do
+            test -f "$f" || { echo "Missing required native asset: $f" >&2; exit 1; }
+          done
+
+      - name: Cache Axmol 2.x engine & prebuilt dependencies
+        id: cache-axmol-ios
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/axmol
+          key: axmol-ios-arm64-${{ env.AXMOL_REF }}-v1
+          restore-keys: |
+            axmol-ios-arm64-${{ env.AXMOL_REF }}-
+
+      - name: Checkout & bootstrap Axmol 2.x (iOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          AX_DIR="${RUNNER_TEMP}/axmol"
+          if [ ! -f "${AX_DIR}/core/CMakeLists.txt" ]; then
+            git clone --depth 1 --branch "${AXMOL_REF}" "${AXMOL_REPO}" "${AX_DIR}"
+          fi
+          pushd "${AX_DIR}"
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -NoProfile -File ./setup.ps1 -p ios || pwsh -NoProfile -File ./setup.ps1
+          else
+            brew install --cask powershell
+            pwsh -NoProfile -File ./setup.ps1 -p ios || pwsh -NoProfile -File ./setup.ps1
+          fi
+          popd
+          echo "AX_ROOT=${AX_DIR}" >> "$GITHUB_ENV"
+
+      - name: Configure Xcode iOS project via CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native_cpp -B native_cpp/build_ios \
+            -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DAX_ROOT="$AX_ROOT" \
+            -DAX_ENABLE_EXT_LUA=ON \
+            -DAX_ENABLE_EXT_SPINE=OFF \
+            -DAX_ENABLE_EXT_FAIRYGUI=OFF \
+            -DAX_ENABLE_EXT_DRAGONBONES=OFF \
+            -DAX_ENABLE_EXT_GUI=ON \
+            -DAX_ENABLE_EXT_COCOSTUDIO=ON \
+            -DAX_BUILD_TESTS=OFF
+
+      - name: Build iOS app & package InuYasha-iOS.ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project native_cpp/build_ios/InuYasha.xcodeproj \
+            -scheme InuYasha \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+          APP_BUNDLE=$(find native_cpp/build_ios -type d -name "InuYasha.app" | grep -E "Release-iphoneos|iphoneos" | head -n 1 || true)
+          if [ -z "$APP_BUNDLE" ]; then
+            APP_BUNDLE=$(find native_cpp/build_ios -type d -name "InuYasha.app" | head -n 1 || true)
+          fi
+          test -n "$APP_BUNDLE" && test -d "$APP_BUNDLE"
+
+          IPA_STAGE="${RUNNER_TEMP}/ipa_stage"
+          rm -rf "$IPA_STAGE"
+          mkdir -p "$IPA_STAGE/Payload" "$GITHUB_WORKSPACE/dist_native_cpp/ios"
+          DST_APP="$IPA_STAGE/Payload/InuYasha.app"
+          cp -R "$APP_BUNDLE" "$DST_APP"
+
+          # Remove any stale macOS-style Resources/Content duplication and embed Content/ cleanly ONCE
+          rm -rf "$DST_APP/Resources/Content"
+          if [ ! -f "$DST_APP/Content/src_override/main.lua" ]; then
+            mkdir -p "$DST_APP/Content"
+            cp -R native_cpp/Content/* "$DST_APP/Content/"
+          fi
+          # Ensure opaque PNG AppIcons are present in .app root (required by AltStore/Sideloadly/ESign/TrollStore)
+          cp -f native_cpp/proj.ios_mac/ios/icons/*.png "$DST_APP/"
+          # Ensure Info.plist is exact, valid, and has NO unexpanded ${...} placeholders
+          cp -f native_cpp/proj.ios_mac/ios/Info.plist "$DST_APP/Info.plist"
+          plutil -lint "$DST_APP/Info.plist"
+          plutil -convert binary1 "$DST_APP/Info.plist"
+
+          # Verify real iphoneos arm64 Mach-O executable and permissions
+          chmod +x "$DST_APP/InuYasha"
+          lipo -info "$DST_APP/InuYasha" | grep -q "arm64"
+          otool -l "$DST_APP/InuYasha" | grep -E "platform|LC_BUILD_VERSION" | head -n 10
+
+          # Verify critical bundled Lua/asset files exist
+          for f in \
+            "$DST_APP/InuYasha" \
+            "$DST_APP/Info.plist" \
+            "$DST_APP/Icon-60@2x.png" \
+            "$DST_APP/Icon-60@3x.png" \
+            "$DST_APP/Content/src_override/main.lua" \
+            "$DST_APP/Content/src_override/cocos/init.lua" \
+            "$DST_APP/Content/src/Data/ServerInfo.lua" \
+            "$DST_APP/Content/src/Data/NetworkResData.lua" \
+            "$DST_APP/Content/src/game.lua" \
+            "$DST_APP/Content/res/UTMCAFETA.ttf"; do
+            test -f "$f" || { echo "iOS .app MISSING CRITICAL FILE: $f" >&2; exit 1; }
+          done
+
+          # Strip macOS extended attributes & apply clean ad-hoc signature so TrollStore installs directly
+          # and Sideloadly / AltStore / SideStore / ESign / Scarlet can re-sign cleanly
+          xattr -cr "$DST_APP" || true
+          find "$DST_APP" -name ".DS_Store" -o -name "._*" | xargs rm -f || true
+          codesign --force --deep --sign - \
+            --entitlements native_cpp/proj.ios_mac/ios/entitlements.plist \
+            "$DST_APP"
+          codesign --verify --verbose=2 "$DST_APP"
+
+          OUT_IPA="$GITHUB_WORKSPACE/dist_native_cpp/ios/InuYasha-iOS.ipa"
+          (cd "$IPA_STAGE" && zip -qry --symlinks "$OUT_IPA" Payload -x "*.DS_Store" "*__MACOSX*")
+          ls -lh "$OUT_IPA"
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: InuYasha-iOS
+          path: dist_native_cpp/ios/InuYasha-iOS.ipa
+          retention-days: 30

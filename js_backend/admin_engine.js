@@ -1,0 +1,3606 @@
+/**
+ * Live Admin Control Plane Engine for InuYasha Web.
+ * Stores all dynamic server configs, events, notices, module toggles, and global reward campaigns
+ * inside `player_feature_state` under GLOBAL_SCOPE ("__global__"), so everything syncs automatically
+ * to Turso with ZERO schema migrations and ZERO Cloudflare DO SQLite writes.
+ */
+
+import { HERO_MODELS, getEnvVar, hashPwFastAsync, loadCfg, loadItems, nowTs, parseLuaItemsTable, uuid4 } from "./runtime_env.js";
+import * as mp from "./multiplayer_store.js";
+import { check_bag_capacity_for_rewards, grant_reward_list, hydrate_reward_groups } from "./rpc_common.js";
+import { nextNumericEntityId } from "./seq_id.js";
+
+export const DEFAULT_SYSTEM_CONFIG = Object.freeze({
+  unlimitedMode: getEnvVar("INU_UNLIMITED_MODE", "0") !== "0",
+  redRecruitEnabled: getEnvVar("INU_RED_RECRUIT", "1") !== "0",
+  storyDifficultyMult: 1.0,
+  storyGoldMult: 1.0,
+  storyExpMult: 1.0,
+  maintenanceMode: false,
+  maintenanceMsg: "Máy chủ đang bảo trì nâng cấp, vui lòng quay lại sau ít phút!",
+});
+
+export const CN_SDK_DISABLED_MODULES = Object.freeze([
+  2705, 2713, 2714, 2715, 8700, 8800, 8801, 8802, 8900, 10201, 10401, 10901,
+]);
+
+export const DEFAULT_MODULES = [
+  { SubModuleId: 1000, OrderNum: 1, IfOpen: 1, Name: "Chiến Dịch (Mạo Hiểm)" },
+  { SubModuleId: 1100, OrderNum: 2, IfOpen: 1, Name: "Đội Hình & Tướng" },
+  { SubModuleId: 1200, OrderNum: 3, IfOpen: 1, Name: "Túi Đồ" },
+  { SubModuleId: 1300, OrderNum: 4, IfOpen: 1, Name: "Cửa Hàng" },
+  { SubModuleId: 1400, OrderNum: 5, IfOpen: 1, Name: "Chiêu Mộ" },
+  { SubModuleId: 2702, OrderNum: 6, IfOpen: 1, Name: "Phúc Lợi / Điểm Danh" },
+  { SubModuleId: 2706, OrderNum: 7, IfOpen: 1, Name: "HĐ Đặc Sắc - Thể Lực Miễn Phí" },
+  { SubModuleId: 2711, OrderNum: 8, IfOpen: 1, Name: "HĐ Đặc Sắc - Chiêu Tài Miêu" },
+  { SubModuleId: 2712, OrderNum: 9, IfOpen: 1, Name: "HĐ Đặc Sắc - Điểm Danh Tháng" },
+  { SubModuleId: 2704, OrderNum: 10, IfOpen: 1, Name: "HĐ Đặc Sắc - Phúc Lợi VIP" },
+  { SubModuleId: 2703, OrderNum: 11, IfOpen: 1, Name: "HĐ Đặc Sắc - Quỹ Trưởng Thành" },
+  { SubModuleId: 2716, OrderNum: 12, IfOpen: 1, Name: "HĐ Đặc Sắc - Giftcode" },
+  { SubModuleId: 3300, OrderNum: 13, IfOpen: 1, Name: "Nạp Tiền" },
+  { SubModuleId: 6100, OrderNum: 14, IfOpen: 1, Name: "Đấu Liên Server (PVPInter)" },
+  { SubModuleId: 2400, OrderNum: 15, IfOpen: 1, Name: "Trung Tâm Lĩnh Thưởng (Nhận Quà Admin)" },
+  { SubModuleId: 3100, OrderNum: 16, IfOpen: 1, Name: "Nạp Lần Đầu (FirstRecharge)" },
+  { SubModuleId: 3700, OrderNum: 16, IfOpen: 0, Name: "Quà Online (OnlineReward)" },
+  { SubModuleId: 6701, OrderNum: 17, IfOpen: 0, Name: "Bảng Xếp Hạng (LeaderBoard)" },
+  { SubModuleId: 6300, OrderNum: 18, IfOpen: 0, Name: "Vui Noel / Lễ Hội (Festival)" },
+  { SubModuleId: 6400, OrderNum: 19, IfOpen: 0, Name: "Hoạt Động Chung (CommonHoliday)" },
+  { SubModuleId: 7400, OrderNum: 20, IfOpen: 1, Name: "Sủng Vật (Pet 2.0)" },
+  { SubModuleId: 7500, OrderNum: 21, IfOpen: 1, Name: "Sủng Vật Chi Nguyên (PetOut)" },
+  { SubModuleId: 8300, OrderNum: 22, IfOpen: 1, Name: "Thành Trên Mây (Thần Vực)" },
+  { SubModuleId: 9800, OrderNum: 23, IfOpen: 1, Name: "Săn Theo Đội (TeamHunt)" },
+  { SubModuleId: 9900, OrderNum: 24, IfOpen: 1, Name: "Di Hồn (MoveSoul)" },
+  { SubModuleId: 10101, OrderNum: 25, IfOpen: 1, Name: "Vạn Kim Cương (Đại Phú Ông)" },
+  { SubModuleId: 10301, OrderNum: 26, IfOpen: 1, Name: "Vạn Cổ Đại Hội (Đấu Công Bằng)" },
+  { SubModuleId: 10501, OrderNum: 27, IfOpen: 1, Name: "Yêu Hóa (Demon)" },
+  { SubModuleId: 10601, OrderNum: 28, IfOpen: 1, Name: "Thần Khí (GodWeapon)" },
+  { SubModuleId: 11001, OrderNum: 29, IfOpen: 1, Name: "Bí Cảnh (Uncharted)" },
+  { SubModuleId: 2717, OrderNum: 30, IfOpen: 0, Name: "Chia Sẻ Facebook (Đã bỏ)" },
+  { SubModuleId: 2705, OrderNum: 31, IfOpen: 0, Name: "Chia Sẻ Hàng Ngày (SDK CN)" },
+  { SubModuleId: 2713, OrderNum: 32, IfOpen: 0, Name: "Theo Dõi WeChat 2713 (SDK CN)" },
+  { SubModuleId: 2714, OrderNum: 33, IfOpen: 0, Name: "Chia Sẻ WeChat (SDK CN)" },
+  { SubModuleId: 2715, OrderNum: 34, IfOpen: 0, Name: "Chia Sẻ Weibo (SDK CN)" },
+  { SubModuleId: 8700, OrderNum: 35, IfOpen: 0, Name: "Bao Lì Xì WeChat (SDK CN)" },
+  { SubModuleId: 8800, OrderNum: 36, IfOpen: 0, Name: "Theo Dõi WeChat 8800 (SDK CN)" },
+  { SubModuleId: 8801, OrderNum: 37, IfOpen: 0, Name: "Sự Kiện WeChat (SDK CN)" },
+  { SubModuleId: 8802, OrderNum: 38, IfOpen: 0, Name: "Quà Theo Dõi WeChat (SDK CN)" },
+  { SubModuleId: 8900, OrderNum: 39, IfOpen: 0, Name: "Thư Quý Tân VIP CN (SDK CN)" },
+  { SubModuleId: 10201, OrderNum: 40, IfOpen: 0, Name: "Điểm Danh WeChat (SDK CN)" },
+  { SubModuleId: 10401, OrderNum: 41, IfOpen: 0, Name: "Chống Nghiện Game CN (SDK CN)" },
+  { SubModuleId: 10901, OrderNum: 42, IfOpen: 0, Name: "CSKH Nội Địa CN (SDK CN)" },
+  { SubModuleId: 4100, OrderNum: 43, IfOpen: 0, Name: "Đạn Mạc (Barrage)" },
+  { SubModuleId: 5900, OrderNum: 44, IfOpen: 0, Name: "Giao Diện Năm Mới (CN)" },
+  { SubModuleId: 9600, OrderNum: 45, IfOpen: 0, Name: "Chuyển Đổi Hoạt Hình (CartoonSwitch)" },
+];
+
+export const EVENT_PRESETS = [
+  // 1. Chiêu Mộ Thần Tướng (9300)
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 81, activityEnumId: 81, name: "Chiêu Mộ Thần Tướng A (InuYasha / Sesshomaru / Naraku)" },
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 82, activityEnumId: 82, name: "Chiêu Mộ Thần Tướng B (Inu no Taishou / Midoriko / Takemaru)" },
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 83, activityEnumId: 83, name: "Chiêu Mộ Thần Tướng D (Tứ Đấu Thần / Inu Kimi)" },
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 84, activityEnumId: 84, name: "Chiêu Mộ Thần Tướng I (InuYasha / Inu no Taishou / Kikyo)" },
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 85, activityEnumId: 85, name: "Chiêu Mộ Thần Tướng S (Sesshomaru / Midoriko / Kanade Hime)" },
+  { category: "Chiêu Mộ Thần Tướng (9300)", moduleSub: 9300, activityId: 86, activityEnumId: 86, name: "Chiêu Mộ Thần Tướng N (Naraku / Takemaru / Kaguya)" },
+
+  // 2. Sự Kiện Nạp & Tiêu (44xx)
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4401, activityId: 4401, activityEnumId: 1, name: "Hạn Giờ - Nạp Đơn" },
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4402, activityId: 4402, activityEnumId: 2, name: "Hạn Giờ - Tích Nạp" },
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4403, activityId: 4403, activityEnumId: 3, name: "Hạn Giờ - Tích Tiêu" },
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4405, activityId: 4405, activityEnumId: 5, name: "Hạn Giờ - Nạp Tích Lũy Ngày" },
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4407, activityId: 4407, activityEnumId: 7, name: "Nhân Đôi Kim Cương" },
+  { category: "Nạp & Tiêu Hạn Giờ", moduleSub: 4429, activityId: 4429, activityEnumId: 29, name: "Nạp Đơn Chọn Quà (Hảo Lễ)" },
+
+  // 3. Sự Kiện Vui Chơi & Quay Thưởng
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4406, activityId: 4406, activityEnumId: 6, name: "Hạn Giờ - Đổi Quà" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4409, activityId: 4409, activityEnumId: 9, name: "Cây Ước Nguyện" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4410, activityId: 4410, activityEnumId: 10, name: "Thần Binh Hạn Giờ" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4412, activityId: 4412, activityEnumId: 12, name: "Vòng Quay Bảo Khố" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4426, activityId: 4426, activityEnumId: 26, name: "Đập Trứng Vàng" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4427, activityId: 4427, activityEnumId: 27, name: "Đăng Nhập Tích Lũy" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4428, activityId: 4428, activityEnumId: 28, name: "Shop Tích Điểm" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4432, activityId: 4432, activityEnumId: 32, name: "Cây Tiền (Rung Cây Tài Lộc)" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 4700, activityId: 4700, activityEnumId: 4700, name: "Nhiệm Vụ Hạn Giờ" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 6800, activityId: 6800, activityEnumId: 6800, name: "Giờ Vàng Giá Sốc (Săn Sale)" },
+  { category: "Vui Chơi & Quay Thưởng", moduleSub: 6900, activityId: 6900, activityEnumId: 6900, name: "Treo Thưởng Hạn Giờ" },
+
+  // 4. Phúc Lợi x2 & Giảm Giá (4413..4420)
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4413, activityId: 4413, activityEnumId: 13, name: "Phúc Lợi Đấu Trường" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4414, activityId: 4414, activityEnumId: 14, name: "Phúc Lợi Đấu Võ Đại Hội" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4415, activityId: 4415, activityEnumId: 15, name: "Phúc Lợi Kim Khố" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4416, activityId: 4416, activityEnumId: 16, name: "Giảm Giá Triệu Hồi Trang Bị" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4417, activityId: 4417, activityEnumId: 17, name: "Giảm Giá Chiêu Mộ Tướng" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4418, activityId: 4418, activityEnumId: 18, name: "Bạo Kích Ghép Trang Bị" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4419, activityId: 4419, activityEnumId: 19, name: "Bạo Kích Triệu Hồi Trang Bị" },
+  { category: "Phúc Lợi x2 & Giảm Giá", moduleSub: 4420, activityId: 4420, activityEnumId: 20, name: "x2 Chiến Công Huyết Chiến Yêu Vực" },
+
+  // 5. Đua Top Xếp Hạng (4421, 4422, 4430)
+  { category: "Đua Top Xếp Hạng", moduleSub: 4421, activityId: 4421, activityEnumId: 21, name: "Đua Top Nạp" },
+  { category: "Đua Top Xếp Hạng", moduleSub: 4422, activityId: 4422, activityEnumId: 22, name: "Đua Top Tiêu Phí" },
+  { category: "Đua Top Xếp Hạng", moduleSub: 4430, activityId: 4430, activityEnumId: 30, name: "Đua Top Tích Điểm (Năng Động)" },
+
+  // 6. Sự Kiện Lễ Hội (63xx)
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6301, activityId: 6301, activityEnumId: 1, name: "Lễ Hội - Tích Nạp" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6302, activityId: 6302, activityEnumId: 2, name: "Lễ Hội - Nạp Đơn" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6303, activityId: 6303, activityEnumId: 3, name: "Lễ Hội - Đổi Quà" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6304, activityId: 6304, activityEnumId: 4, name: "Lễ Hội - Vòng Quay Bảo Khố" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6305, activityId: 6305, activityEnumId: 5, name: "Lễ Hội - Cây Tiền" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6306, activityId: 6306, activityEnumId: 6, name: "Lễ Hội - Đập Trứng Vàng" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6308, activityId: 6308, activityEnumId: 8, name: "Lễ Hội - Đăng Nhập" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6309, activityId: 6309, activityEnumId: 9, name: "Lễ Hội - Tích Tiêu" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6311, activityId: 6311, activityEnumId: 11, name: "Lễ Hội - Shop Tích Điểm" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6313, activityId: 6313, activityEnumId: 13, name: "Lễ Hội - Đua Top Tích Điểm" },
+  { category: "Lễ Hội (Festival 63xx)", moduleSub: 6314, activityId: 6314, activityEnumId: 14, name: "Lễ Hội - Nạp Chọn Quà" },
+
+  // 7. Sự Kiện Chung (64xx)
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6401, activityId: 6401, activityEnumId: 1, name: "Sự Kiện Chung - Tích Nạp" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6402, activityId: 6402, activityEnumId: 2, name: "Sự Kiện Chung - Nạp Đơn" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6403, activityId: 6403, activityEnumId: 3, name: "Sự Kiện Chung - Đổi Quà" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6404, activityId: 6404, activityEnumId: 4, name: "Sự Kiện Chung - Vòng Quay Bảo Khố" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6405, activityId: 6405, activityEnumId: 5, name: "Sự Kiện Chung - Cây Tiền" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6406, activityId: 6406, activityEnumId: 6, name: "Sự Kiện Chung - Đập Trứng Vàng" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6408, activityId: 6408, activityEnumId: 8, name: "Sự Kiện Chung - Đăng Nhập" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6409, activityId: 6409, activityEnumId: 9, name: "Sự Kiện Chung - Tích Tiêu" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6411, activityId: 6411, activityEnumId: 11, name: "Sự Kiện Chung - Shop Tích Điểm" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6413, activityId: 6413, activityEnumId: 13, name: "Sự Kiện Chung - Đua Top Tích Điểm" },
+  { category: "Sự Kiện Chung (64xx)", moduleSub: 6414, activityId: 6414, activityEnumId: 14, name: "Sự Kiện Chung - Nạp Chọn Quà" },
+
+  // 8. Sự Kiện v600 (Đại Phú Ông, Phi Hành Khí, Bảo Tàng Sát Điện, Rơi Hạn Giờ, Tích Điểm Mới)
+  { category: "Sự Kiện v600", moduleSub: 10101, activityId: 10101, activityEnumId: 104, name: "v600 - Vạn Kim Cương (Đại Phú Ông)" },
+  { category: "Sự Kiện v600", moduleSub: 8400, activityId: 8400, activityEnumId: 102, name: "v600 - Đổi Phi Hành Khí Hạn Giờ" },
+  { category: "Sự Kiện v600", moduleSub: 8500, activityId: 8500, activityEnumId: 47, name: "v600 - Bảo Tàng Sát Sinh Hoàn" },
+  { category: "Sự Kiện v600", moduleSub: 4431, activityId: 4431, activityEnumId: 39, name: "v600 - Phúc Lợi Rơi Đặc Biệt Boss" },
+  { category: "Sự Kiện v600", moduleSub: 4433, activityId: 4433, activityEnumId: 49, name: "v600 - Rơi Vật Phẩm Lễ Hội Hạn Giờ" },
+  { category: "Sự Kiện v600", moduleSub: 10701, activityId: 10701, activityEnumId: 105, name: "v600 - Phản Hồi Năng Động (ActiveFeedback)" },
+  { category: "Sự Kiện v600", moduleSub: 11201, activityId: 11201, activityEnumId: 106, name: "v600 - Đua Top Tích Điểm Mới (IntegralRanking)" },
+  { category: "Sự Kiện v600", moduleSub: 4430, activityId: 4430, activityEnumId: 45, name: "v600 - Đua Top Tích Điểm Nạp (TimedScoreRank)" },
+];
+
+export const EVENT_CONFLICT_GROUPS = [
+  { key: "money_tree", label: "Cây Tiền", subs: [4432, 6305, 6405] },
+  { key: "single_recharge", label: "Nạp Đơn", subs: [4401, 6302, 6402] },
+  { key: "total_recharge", label: "Tích Nạp", subs: [4402, 6301, 6401] },
+  { key: "total_spend", label: "Tích Tiêu", subs: [4403, 6309, 6409] },
+  { key: "exchange", label: "Đổi Quà", subs: [4406, 6303, 6403] },
+  { key: "luck_draw", label: "Vòng Quay Bảo Khố", subs: [4412, 6304, 6404] },
+  { key: "smash_eggs", label: "Đập Trứng Vàng", subs: [4426, 6306, 6406] },
+  { key: "day_login", label: "Đăng Nhập Tích Lũy", subs: [4427, 6308, 6408] },
+  { key: "score_shop", label: "Shop Tích Điểm", subs: [4428, 6311, 6411] },
+  { key: "choice_recharge", label: "Nạp Chọn Quà", subs: [4429, 6314, 6414] },
+  { key: "score_rank", label: "Đua Top Tích Điểm", subs: [4430, 6313, 6413] },
+];
+
+const EVENT_CONFLICT_MAP = new Map();
+for (const grp of EVENT_CONFLICT_GROUPS) {
+  for (const sub of grp.subs) {
+    EVENT_CONFLICT_MAP.set(sub, grp);
+  }
+}
+
+export function getEventConflictInfo(ev) {
+  const sub = mp.safeInt(ev?.moduleSub, 0);
+  if (sub === 9300) {
+    const enumId = mp.safeInt(ev?.activityEnumId ?? ev?.activityId, 81) || 81;
+    return {
+      key: `recruit_9300:${enumId}`,
+      label: String(ev?.name || `Chiêu Mộ Thần Tướng #${enumId}`).trim(),
+    };
+  }
+  const grp = EVENT_CONFLICT_MAP.get(sub);
+  if (grp) return { key: grp.key, label: grp.label };
+  return { key: `mod:${sub}`, label: String(ev?.name || `Module ${sub}`).trim() };
+}
+
+// In-memory fast cache synchronized per-process/DO when config is loaded or updated
+let _liveSysConfig = { ...DEFAULT_SYSTEM_CONFIG };
+let _liveTimedActivities = null;
+let _liveModulesInfo = null;
+let _liveSyncVersion = Math.floor(Date.now() / 1000);
+
+export function bumpLiveSyncVersion() {
+  _liveSyncVersion = Math.max(_liveSyncVersion + 1, Math.floor(Date.now() / 1000));
+  return _liveSyncVersion;
+}
+
+export function getLiveSyncVersion() {
+  return _liveSyncVersion;
+}
+
+export function getCachedModulesInfo() {
+  return _liveModulesInfo;
+}
+
+function defaultEventsList() {
+  return [
+    {
+      id: "evt-red-recruit-81",
+      moduleSub: 9300,
+      activityId: 81,
+      activityEnumId: 81,
+      name: "Chiêu Mộ Thần Tướng A (InuYasha / Sesshomaru / Naraku)",
+      startDate: "2025-01-01 00:00:00",
+      endDate: "2099-12-31 23:59:59",
+      xssx: 1,
+      enabled: true,
+    },
+    {
+      id: "evt-4409-wishing-tree",
+      moduleSub: 4409,
+      activityId: 4409,
+      activityEnumId: 9,
+      name: "Cây Ước Nguyện",
+      startDate: "2025-01-01 00:00:00",
+      endDate: "2099-12-31 23:59:59",
+      xssx: 2,
+      enabled: true,
+    },
+    {
+      id: "evt-4412-luck-draw",
+      moduleSub: 4412,
+      activityId: 4412,
+      activityEnumId: 12,
+      name: "Vòng Quay Bảo Khố",
+      startDate: "2025-01-01 00:00:00",
+      endDate: "2099-12-31 23:59:59",
+      xssx: 3,
+      enabled: true,
+    },
+    {
+      id: "evt-4426-smash-eggs",
+      moduleSub: 4426,
+      activityId: 4426,
+      activityEnumId: 26,
+      name: "Đập Trứng Vàng",
+      startDate: "2025-01-01 00:00:00",
+      endDate: "2099-12-31 23:59:59",
+      xssx: 4,
+      enabled: true,
+    },
+    {
+      id: "evt-4427-day-login",
+      moduleSub: 4427,
+      activityId: 4427,
+      activityEnumId: 27,
+      name: "Đăng Nhập Tích Lũy",
+      startDate: "2025-01-01 00:00:00",
+      endDate: "2099-12-31 23:59:59",
+      xssx: 5,
+      enabled: true,
+    },
+  ];
+}
+
+function parseDateTimeToSec(str) {
+  if (!str) return 0;
+  const s = String(str).trim().replace(" ", "T");
+  // Treat naive timestamps as UTC+7 (Vietnam time)
+  const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s);
+  const ms = Date.parse(hasTz ? s : `${s}+07:00`);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+}
+
+const _adminReadCache = {
+  sysCfg: { key: "", value: null },
+  events: { key: "", value: null },
+  activeEvents: { key: "", value: null },
+  modules: { key: "", value: null },
+  effectiveModules: { key: "", value: null },
+  servers: { key: "", value: null },
+  banned: { key: "", value: null },
+  globalRewards: { key: "", value: null },
+  globalEmails: { key: "", value: null },
+};
+
+function _globalFeatureCacheKey(feature) {
+  return `${mp.getGlobalResetEpoch()}:${mp.getGlobalFeatureVersion(feature)}`;
+}
+
+export function getAdminSyncVersion() {
+  const epoch = mp.getGlobalResetEpoch();
+  const vEvt = mp.getGlobalFeatureVersion("admin_events");
+  const vMod = mp.getGlobalFeatureVersion("admin_modules");
+  const minBucket = Math.floor(nowTs() / 60);
+  return `${epoch}:${vEvt}:${vMod}:${minBucket}`;
+}
+
+export function getSystemConfig(conn) {
+  if (!conn) return { ..._liveSysConfig };
+  const cKey = _globalFeatureCacheKey("admin_system_config");
+  if (_adminReadCache.sysCfg.key === cKey && _adminReadCache.sysCfg.value) {
+    return { ..._adminReadCache.sysCfg.value };
+  }
+  const raw = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_system_config", () => ({
+    ...DEFAULT_SYSTEM_CONFIG,
+  }));
+  const cfg = {
+    unlimitedMode: raw.unlimitedMode !== undefined ? Boolean(raw.unlimitedMode) : DEFAULT_SYSTEM_CONFIG.unlimitedMode,
+    redRecruitEnabled: raw.redRecruitEnabled !== undefined ? Boolean(raw.redRecruitEnabled) : DEFAULT_SYSTEM_CONFIG.redRecruitEnabled,
+    storyDifficultyMult: Math.max(0.25, Math.min(3.0, Number(raw.storyDifficultyMult) || 1.0)),
+    storyGoldMult: Math.max(0.25, Math.min(10.0, Number(raw.storyGoldMult) || 1.0)),
+    storyExpMult: Math.max(0.25, Math.min(10.0, Number(raw.storyExpMult) || 1.0)),
+    maintenanceMode: Boolean(raw.maintenanceMode),
+    maintenanceMsg: String(raw.maintenanceMsg || DEFAULT_SYSTEM_CONFIG.maintenanceMsg),
+  };
+  _liveSysConfig = cfg;
+  _adminReadCache.sysCfg = { key: cKey, value: cfg };
+  return { ...cfg };
+}
+
+export function getCachedSystemConfig() {
+  return _liveSysConfig;
+}
+
+export function saveSystemConfig(conn, patch) {
+  const cur = getSystemConfig(conn);
+  const next = {
+    unlimitedMode: patch.unlimitedMode !== undefined ? Boolean(patch.unlimitedMode) : cur.unlimitedMode,
+    redRecruitEnabled: patch.redRecruitEnabled !== undefined ? Boolean(patch.redRecruitEnabled) : cur.redRecruitEnabled,
+    storyDifficultyMult:
+      patch.storyDifficultyMult !== undefined
+        ? Math.max(0.25, Math.min(3.0, Number(patch.storyDifficultyMult) || 1.0))
+        : cur.storyDifficultyMult,
+    storyGoldMult:
+      patch.storyGoldMult !== undefined
+        ? Math.max(0.25, Math.min(10.0, Number(patch.storyGoldMult) || 1.0))
+        : cur.storyGoldMult,
+    storyExpMult:
+      patch.storyExpMult !== undefined
+        ? Math.max(0.25, Math.min(10.0, Number(patch.storyExpMult) || 1.0))
+        : cur.storyExpMult,
+    maintenanceMode: patch.maintenanceMode !== undefined ? Boolean(patch.maintenanceMode) : cur.maintenanceMode,
+    maintenanceMsg:
+      patch.maintenanceMsg !== undefined
+        ? String(patch.maintenanceMsg || DEFAULT_SYSTEM_CONFIG.maintenanceMsg).slice(0, 300)
+        : cur.maintenanceMsg,
+  };
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_system_config", next);
+  _liveSysConfig = next;
+  _adminReadCache.sysCfg = { key: _globalFeatureCacheKey("admin_system_config"), value: next };
+  return next;
+}
+
+export function getAdminEvents(conn) {
+  if (!conn) return defaultEventsList();
+  const cKey = _globalFeatureCacheKey("admin_events");
+  if (_adminReadCache.events.key === cKey && Array.isArray(_adminReadCache.events.value)) {
+    return _adminReadCache.events.value;
+  }
+  const state = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_events", () => ({
+    list: defaultEventsList(),
+  }));
+  const list = Array.isArray(state.list) ? state.list : defaultEventsList();
+  _adminReadCache.events = { key: cKey, value: list };
+  return list;
+}
+
+export function saveAdminEvents(conn, list) {
+  const clean = (Array.isArray(list) ? list : []).map((e, idx) => ({
+    id: String(e.id || `evt-${Date.now()}-${idx}`),
+    moduleSub: mp.safeInt(e.moduleSub, 9300),
+    activityId: mp.safeInt(e.activityId, mp.safeInt(e.moduleSub, 81)),
+    activityEnumId: mp.safeInt(e.activityEnumId, mp.safeInt(e.activityId, 81)),
+    name: String(e.name || "Sự Kiện").trim().slice(0, 80),
+    startDate: String(e.startDate || "2025-01-01 00:00:00").trim(),
+    endDate: String(e.endDate || "2099-12-31 23:59:59").trim(),
+    xssx: mp.safeInt(e.xssx, idx + 1),
+    enabled: Boolean(e.enabled),
+  }));
+  const seenEnabled = new Map();
+  for (const ev of clean) {
+    if (!ev.enabled) continue;
+    const info = getEventConflictInfo(ev);
+    if (seenEnabled.has(info.key)) {
+      const prev = seenEnabled.get(info.key);
+      throw new Error(
+        `Chỉ được bật tối đa 1 sự kiện "${info.label}" cùng lúc! Đang xung đột giữa "${prev.name}" và "${ev.name}". Vui lòng tắt bớt 1 sự kiện trước khi lưu.`
+      );
+    }
+    seenEnabled.set(info.key, ev);
+  }
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_events", { list: clean });
+  return clean;
+}
+
+export function getActiveTimedActivityOpenInfo(conn, nowSec = null) {
+  const now = nowSec ?? nowTs();
+  const cacheable = conn && nowSec === null;
+  const cKey = cacheable ? `${_globalFeatureCacheKey("admin_events")}:${Math.floor(now / 15)}` : "";
+  if (cacheable && _adminReadCache.activeEvents.key === cKey && _adminReadCache.activeEvents.value) {
+    return _adminReadCache.activeEvents.value;
+  }
+  const events = getAdminEvents(conn);
+  const out = {};
+  for (const ev of events) {
+    if (!ev.enabled) continue;
+    const startTs = parseDateTimeToSec(ev.startDate);
+    const endTs = parseDateTimeToSec(ev.endDate);
+    if (startTs > 0 && now < startTs) continue;
+    if (endTs > 0 && now > endTs) continue;
+    const key = String(ev.moduleSub);
+    if (!out[key]) out[key] = [];
+    out[key].push({
+      ActivityId: ev.activityId,
+      Name: ev.name,
+      EndDate: endTs || (now + 7 * 86400),
+      Xssx: ev.xssx || 1,
+      ExtraInfo: { ActivityEnumId: ev.activityEnumId },
+    });
+  }
+  _liveTimedActivities = out;
+  if (cacheable) {
+    _adminReadCache.activeEvents = { key: cKey, value: out };
+  }
+  return out;
+}
+
+export function getCachedTimedActivityOpenInfo() {
+  if (_liveTimedActivities) return _liveTimedActivities;
+  return getActiveTimedActivityOpenInfo(null);
+}
+
+export function getActiveTimedRecruitEnumId(conn, preferredEnumId = 0) {
+  const active = getActiveTimedActivityOpenInfo(conn);
+  const list = active && Array.isArray(active["9300"]) ? active["9300"] : [];
+  const pref = mp.safeInt(preferredEnumId, 0);
+  if (pref >= 81 && pref <= 86) {
+    if (list.length === 0) return pref;
+    const matched = list.find(
+      (it) => mp.safeInt(it?.ExtraInfo?.ActivityEnumId ?? it?.ActivityId, 0) === pref
+    );
+    if (matched) return pref;
+  }
+  if (list.length > 0) {
+    const eid = mp.safeInt(list[0]?.ExtraInfo?.ActivityEnumId ?? list[0]?.ActivityId, 81);
+    if (eid >= 81 && eid <= 86) return eid;
+  }
+  return pref >= 81 && pref <= 86 ? pref : 81;
+}
+
+export function getActiveEventEndTime(conn, opts = {}, fallbackTs = null) {
+  const now = nowTs();
+  const fallback = fallbackTs ?? (now + 30 * 86400);
+  const reqActId = mp.safeInt(opts?.activityId, 0);
+  const reqEnumId = mp.safeInt(opts?.activityEnumId, 0);
+  const moduleSubs = Array.isArray(opts?.moduleSubs) ? opts.moduleSubs.map((m) => String(m)) : [];
+  const active = getActiveTimedActivityOpenInfo(conn, now);
+
+  if (reqEnumId > 0 && active && typeof active === "object") {
+    for (const [mKey, arr] of Object.entries(active)) {
+      if (moduleSubs.length > 0 && !moduleSubs.includes(String(mKey))) continue;
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        const eid = mp.safeInt(item?.ExtraInfo?.ActivityEnumId ?? item?.ActivityId, 0);
+        if (eid === reqEnumId && mp.safeInt(item?.EndDate, 0) > 0) {
+          return mp.safeInt(item.EndDate, fallback);
+        }
+      }
+    }
+  }
+
+  if (reqActId > 0 && active && typeof active === "object") {
+    for (const [mKey, arr] of Object.entries(active)) {
+      if (moduleSubs.length > 0 && !moduleSubs.includes(String(mKey))) continue;
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (mp.safeInt(item?.ActivityId, 0) === reqActId && mp.safeInt(item?.EndDate, 0) > 0) {
+          return mp.safeInt(item.EndDate, fallback);
+        }
+      }
+    }
+    for (const arr of Object.values(active)) {
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (mp.safeInt(item?.ActivityId, 0) === reqActId && mp.safeInt(item?.EndDate, 0) > 0) {
+          return mp.safeInt(item.EndDate, fallback);
+        }
+      }
+    }
+  }
+
+  if (moduleSubs.length > 0 && active && typeof active === "object") {
+    for (const mKey of moduleSubs) {
+      const arr = active[mKey];
+      if (Array.isArray(arr) && arr.length > 0 && mp.safeInt(arr[0]?.EndDate, 0) > 0) {
+        return mp.safeInt(arr[0].EndDate, fallback);
+      }
+    }
+  }
+
+  // Fallback to enabled event definition in admin_events if not yet started or just ended
+  const events = getAdminEvents(conn);
+  for (const ev of events) {
+    if (!ev.enabled) continue;
+    const matchAct = reqActId > 0 && mp.safeInt(ev.activityId, 0) === reqActId;
+    const matchMod = moduleSubs.length > 0 && moduleSubs.includes(String(ev.moduleSub));
+    if (matchAct || matchMod) {
+      const endTs = parseDateTimeToSec(ev.endDate);
+      if (endTs > 0) return endTs;
+    }
+  }
+  return fallback;
+}
+
+export function getAdminModules(conn) {
+  const cKey = conn ? _globalFeatureCacheKey("admin_modules") : "";
+  if (conn && _adminReadCache.modules.key === cKey && Array.isArray(_adminReadCache.modules.value)) {
+    return _adminReadCache.modules.value;
+  }
+  const saved = conn
+    ? mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_modules", () => ({
+        overrides: {},
+        v600PetMigrated: true,
+        cnSdkModulesMigrated: true,
+      }))
+    : { overrides: {}, v600PetMigrated: true, cnSdkModulesMigrated: true };
+  const overrides = saved.overrides && typeof saved.overrides === "object" ? { ...saved.overrides } : {};
+  let dirty = false;
+  if (conn && !saved.v600PetMigrated) {
+    delete overrides["7400"];
+    delete overrides["7500"];
+    dirty = true;
+  }
+  if (conn && !saved.cnSdkModulesMigrated) {
+    for (const id of CN_SDK_DISABLED_MODULES) {
+      overrides[String(id)] = 0;
+    }
+    dirty = true;
+  }
+  if (dirty && conn) {
+    mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_modules", {
+      overrides,
+      v600PetMigrated: true,
+      cnSdkModulesMigrated: true,
+    });
+  }
+  const result = DEFAULT_MODULES.map((m) => ({
+    ...m,
+    IfOpen: overrides[String(m.SubModuleId)] !== undefined ? (overrides[String(m.SubModuleId)] ? 1 : 0) : m.IfOpen,
+  }));
+  // Include any custom added module IDs
+  const known = new Set(DEFAULT_MODULES.map((m) => String(m.SubModuleId)));
+  let order = result.length + 1;
+  for (const [k, v] of Object.entries(overrides)) {
+    if (known.has(k)) continue;
+    const id = mp.safeInt(k, 0);
+    if (id > 0) {
+      result.push({ SubModuleId: id, OrderNum: order++, IfOpen: v ? 1 : 0, Name: `Module ${id}` });
+    }
+  }
+  if (conn) {
+    _adminReadCache.modules = { key: _globalFeatureCacheKey("admin_modules"), value: result };
+  }
+  return result;
+}
+
+export function getEffectiveModulesInfo(conn) {
+  const cKey = conn
+    ? `${mp.getGlobalResetEpoch()}:${mp.getGlobalFeatureVersion("admin_events")}:${mp.getGlobalFeatureVersion("admin_modules")}:${Math.floor(nowTs() / 15)}`
+    : "";
+  if (conn && _adminReadCache.effectiveModules.key === cKey && Array.isArray(_adminReadCache.effectiveModules.value)) {
+    return _adminReadCache.effectiveModules.value;
+  }
+  const active = getActiveTimedActivityOpenInfo(conn);
+  const activeKeys = active && typeof active === "object"
+    ? Object.keys(active).filter((k) => Array.isArray(active[k]) && active[k].length > 0)
+    : [];
+  const hasTimed44xx = activeKeys.some((k) => {
+    const n = mp.safeInt(k, 0);
+    return n >= 4401 && n <= 4499;
+  });
+  const hasFest63xx = activeKeys.some((k) => {
+    const n = mp.safeInt(k, 0);
+    return n >= 6301 && n <= 6399;
+  });
+  const hasHoliday64xx = activeKeys.some((k) => {
+    const n = mp.safeInt(k, 0);
+    return n >= 6401 && n <= 6499;
+  });
+  const hasRecruit9300 = activeKeys.includes("9300");
+
+  const list = getAdminModules(conn).map((m) => ({
+    SubModuleId: m.SubModuleId,
+    OrderNum: m.OrderNum,
+    IfOpen: m.IfOpen,
+  }));
+
+  const setModuleOpen = (subId, openVal) => {
+    const existing = list.find((m) => mp.safeInt(m.SubModuleId, 0) === subId);
+    if (existing) {
+      existing.IfOpen = openVal ? 1 : 0;
+    } else {
+      list.push({ SubModuleId: subId, OrderNum: list.length + 1, IfOpen: openVal ? 1 : 0 });
+    }
+  };
+  // Prevent blank "nil" screens on HomeScene when zero 44xx / 63xx / 64xx events are enabled in Admin
+  setModuleOpen(4400, hasTimed44xx);
+  setModuleOpen(6300, hasFest63xx);
+  setModuleOpen(6400, hasHoliday64xx);
+  setModuleOpen(9300, hasRecruit9300);
+
+  _liveModulesInfo = list;
+  if (conn) {
+    const postKey = `${mp.getGlobalResetEpoch()}:${mp.getGlobalFeatureVersion("admin_events")}:${mp.getGlobalFeatureVersion("admin_modules")}:${Math.floor(nowTs() / 15)}`;
+    _adminReadCache.effectiveModules = { key: postKey, value: list };
+  }
+  return list;
+}
+
+export function getLiveSyncPayload(conn, reason = "sync") {
+  const TimedActivityOpenInfo = getActiveTimedActivityOpenInfo(conn);
+  const ModulesInfo = getEffectiveModulesInfo(conn);
+  const SystemConfig = getSystemConfig(conn);
+  return {
+    Version: _liveSyncVersion,
+    Reason: reason,
+    TimeTick: nowTs(),
+    TimedActivityOpenInfo,
+    ModulesInfo,
+    SystemConfig,
+  };
+}
+
+export function saveAdminModules(conn, modules) {
+  const overrides = {};
+  for (const m of Array.isArray(modules) ? modules : []) {
+    const id = mp.safeInt(m.SubModuleId, 0);
+    if (id > 0) overrides[String(id)] = m.IfOpen ? 1 : 0;
+  }
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_modules", {
+    overrides,
+    v600PetMigrated: true,
+    cnSdkModulesMigrated: true,
+  });
+  return getAdminModules(conn);
+}
+
+// ---------------------------------------------------------------------------
+// Notices (Notice.GetNoticeList)
+// ---------------------------------------------------------------------------
+
+export function getAdminNotices(conn) {
+  const custom = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "server_notices", () => ({ list: [], override: false }));
+  if (custom.override && Array.isArray(custom.list)) {
+    return custom.list;
+  }
+  return mp.getServerNotices(conn, 1);
+}
+
+export function saveAdminNotices(conn, list) {
+  const now = nowTs();
+  const clean = (Array.isArray(list) ? list : []).map((n, idx) => ({
+    Id: mp.safeInt(n.Id, idx + 1),
+    NoticeId: mp.safeInt(n.NoticeId ?? n.Id, idx + 1),
+    TagName: String(n.TagName || "Thông Báo").trim().slice(0, 30),
+    Title: String(n.Title || "Thông Báo Hệ Thống").trim().slice(0, 120),
+    Content: String(n.Content || "").trim().slice(0, 2000),
+    SubModuleId: mp.safeInt(n.SubModuleId, 0),
+    Type: mp.safeInt(n.Type, 1),
+    Sort: mp.safeInt(n.Sort, idx + 1),
+    BeginTime: mp.safeInt(n.BeginTime, now - 3600),
+    EndTime: mp.safeInt(n.EndTime, now + 86400 * 365),
+    CreateTime: mp.safeInt(n.CreateTime, now),
+    ServerId: mp.safeInt(n.ServerId, 0), // 0 = all servers
+  }));
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "server_notices", { list: clean, override: true });
+  return clean;
+}
+
+// ---------------------------------------------------------------------------
+// Global Reward Campaigns & Mail Delivery (Reward Center + Player Email)
+// ---------------------------------------------------------------------------
+
+export function getGlobalRewardCampaigns(conn) {
+  if (!conn) return [];
+  const cKey = _globalFeatureCacheKey("admin_global_rewards");
+  if (_adminReadCache.globalRewards.key === cKey && Array.isArray(_adminReadCache.globalRewards.value)) {
+    return [..._adminReadCache.globalRewards.value];
+  }
+  const st = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_global_rewards", () => ({ list: [] }));
+  const list = Array.isArray(st.list) ? st.list : [];
+  _adminReadCache.globalRewards = { key: cKey, value: list };
+  return [...list];
+}
+
+export function saveGlobalRewardCampaigns(conn, list) {
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_global_rewards", { list: Array.isArray(list) ? list : [] });
+  return list;
+}
+
+export function getGlobalEmailCampaigns(conn) {
+  if (!conn) return [];
+  const cKey = _globalFeatureCacheKey("admin_global_emails");
+  if (_adminReadCache.globalEmails.key === cKey && Array.isArray(_adminReadCache.globalEmails.value)) {
+    return [..._adminReadCache.globalEmails.value];
+  }
+  const st = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_global_emails", () => ({ list: [] }));
+  const list = Array.isArray(st.list) ? st.list : [];
+  _adminReadCache.globalEmails = { key: cKey, value: list };
+  return [...list];
+}
+
+export function saveGlobalEmailCampaigns(conn, list) {
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_global_emails", { list: Array.isArray(list) ? list : [] });
+  return list;
+}
+
+export const CURRENCY_CATALOG = [
+  { id: 0, rts: 1111, name: "Kim Cương", kind: "currency", badge: "Tiền tệ", quality: 24, iconUrl: "/public/res/ui/db_1111.png", desc: "Mua shop, quay tướng, reset lượt & tham gia sự kiện" },
+  { id: 0, rts: 1112, name: "Vàng", kind: "currency", badge: "Tiền tệ", quality: 23, iconUrl: "/public/res/ui/db_1112.png", desc: "Cường hóa trang bị, nâng cấp tướng & kỹ năng" },
+  { id: 0, rts: 1102, name: "Thể Lực (VIT)", kind: "currency", badge: "Tiền tệ", quality: 22, iconUrl: "/public/res/ui/db_1102.png", desc: "Vượt ải Chiến Dịch & quét mảnh trang bị" },
+  { id: 0, rts: 1103, name: "Hoạt Lực (STA)", kind: "currency", badge: "Tiền tệ", quality: 21, iconUrl: "/public/res/ui/db_1103.png", desc: "Đấu trường, Đoạt Bảo & hoạt động hằng ngày" },
+  { id: 0, rts: 1101, name: "EXP Nhân Vật", kind: "currency", badge: "Tiền tệ", quality: 21, iconUrl: "/public/res/ui/db_1101.png", desc: "Tăng cấp nhân vật chính & mở khóa nhanh các tính năng" },
+  { id: 0, rts: 1115, name: "Danh Vọng (PVP)", kind: "currency", badge: "Tiền tệ", quality: 20, iconUrl: "/public/res/ui/db_1115.png", desc: "Đổi tướng, bảo vật & tài nguyên Shop Đấu Trường" },
+  { id: 0, rts: 1116, name: "Mảnh Hồn", kind: "currency", badge: "Tiền tệ", quality: 19, iconUrl: "/public/res/ui/db_1116.png", desc: "Đổi mảnh tướng hiếm tại Thần Bí Thương Điếm" },
+  { id: 0, rts: 1117, name: "Đá Hồn (EXP Tướng)", kind: "currency", badge: "Tiền tệ", quality: 18, iconUrl: "/public/res/ui/db_1117.png", desc: "Tăng cấp tướng & đột phá lực chiến nhanh" },
+  { id: 0, rts: 2404, name: "Xu Sủng Vật (PetCoin)", kind: "currency", badge: "Tiền tệ v600", quality: 17, iconUrl: "/public/res/ui/db_2404.png", desc: "Mua mảnh Pet & Nội Đan (16050096) ở Shop Sủng Vật" },
+  { id: 0, rts: 2403, name: "EXP Sủng Vật (PetEXP)", kind: "currency", badge: "Tiền tệ v600", quality: 16, iconUrl: "/public/res/ui/db_2403.png", desc: "Nâng cấp Sủng Vật 2.0 & mở nhánh Thiên Phú" },
+  { id: 0, rts: 1127, name: "Vinh Dự Thần Vực", kind: "currency", badge: "Tiền tệ v600", quality: 15, iconUrl: "/public/res/ui/db_1127.png", desc: "Đổi Yêu Đan & vật phẩm quý tại Shop Thần Vực" },
+  { id: 0, rts: 1128, name: "Linh Tinh Chuyển Sinh", kind: "currency", badge: "Tiền tệ v600", quality: 14, iconUrl: "/public/res/ui/db_1128.png", desc: "Đổi nguyên liệu Chuyển Sinh ở Shop Chuyển Sinh" },
+];
+
+const CURRENCY_NAME_MAP = new Map([
+  ...CURRENCY_CATALOG.map((c) => [c.rts, c.name]),
+  [1123, "Xu Sủng Vật (PetCoin)"],
+  [1124, "EXP Sủng Vật (PetEXP)"],
+]);
+
+const CURRENCY_ICON_MAP = new Map([
+  ...CURRENCY_CATALOG.map((c) => [c.rts, c.iconUrl]),
+  [1123, "/public/res/ui/db_2404.png"],
+  [1124, "/public/res/ui/db_2403.png"],
+]);
+
+// Deterministic icon overrides verified 100% against public/res/res_index.json (works on Cloudflare Workers without fs)
+const GOODS_C_PREFIX_PICS = new Set(["50030", "50031", "50032"]);
+const GOODS_ICON_FALLBACK_BY_ID = new Map([
+  [15070608, "/public/res/ui/mpet_10601.png"],
+  [16080002, "/public/res/ui/tx_11.png"],
+  [16080003, "/public/res/ui/tx_12.png"],
+]);
+const GOODS_MISSING_NUMERIC_PICS = new Set([
+  "50005", "50019", "50091", "50108", "50109", "50110", "50111",
+  "61142", "61143", "61144", "61145", "61146", "61147", "61148", "61149",
+  "61150", "61151", "61152", "61153", "61154", "61155", "61156", "61157", "61158",
+]);
+
+function normalizePicFile(rawPic) {
+  const s = String(rawPic || "").trim().replace(/^.*\//, "");
+  if (!s || s === "0") return "";
+  return /\.(png|jpg|jpeg|webp)$/i.test(s) ? s : `${s}.png`;
+}
+
+function resolveCatalogIconUrl(kindKey, row, id) {
+  if (kindKey === "currency") {
+    return CURRENCY_ICON_MAP.get(mp.safeInt(id, 0)) || "/public/res/ui/db_1111.png";
+  }
+  if (GOODS_ICON_FALLBACK_BY_ID.has(id)) {
+    return GOODS_ICON_FALLBACK_BY_ID.get(id);
+  }
+  if (kindKey === "hero") {
+    const f = normalizePicFile(row.smallPic || row.pic || row.headPic);
+    return f ? `/public/res/ui/${f}` : "/public/res/ui/xy_s_0059.png";
+  }
+  if (kindKey === "fashion" || kindKey === "demon_fashion") {
+    const f = normalizePicFile(row.headerPic || row.pic || row.icon);
+    return f ? `/public/res/ui/${f}` : "/public/res/ui/tx_11.png";
+  }
+  if (kindKey === "pet") {
+    const f = normalizePicFile(row.minPic || row.pic || row.icon);
+    return f ? `/public/res/ui/${f}` : "/public/res/ui/mpet_10101.png";
+  }
+  if (kindKey === "zhenjue") {
+    const f = normalizePicFile(row.icon || row.pic);
+    return f ? `/public/res/ui/${f}` : "/public/res/ui/zjs_11101.png";
+  }
+  const GOODS_STYLE_KINDS = new Set([
+    "goods",
+    "gift_box",
+    "goods_prop",
+    "goods_gem",
+    "goods_pet_skill",
+    "goods_barrier",
+    "hero_debris",
+    "pet_debris",
+    "demon_debris",
+    "zhenjue_debris",
+  ]);
+  if (GOODS_STYLE_KINDS.has(kindKey)) {
+    const raw = String(row.pic || row.smallPic || row.icon || "").trim().replace(/^.*\//, "").replace(/\.png$/i, "");
+    if (!raw || raw === "0") {
+      return kindKey === "pet_debris" ? "/public/res/ui/mpet_10601.png" : "/public/res/ui/dj_50001.png";
+    }
+    if (GOODS_C_PREFIX_PICS.has(raw)) return `/public/res/ui/c_${raw}.png`;
+    if (GOODS_MISSING_NUMERIC_PICS.has(raw)) {
+      return raw.startsWith("6") ? "/public/res/ui/dj_60001.png" : "/public/res/ui/dj_50001.png";
+    }
+    if (/^\d+$/.test(raw)) return `/public/res/ui/dj_${raw}.png`;
+    return `/public/res/ui/${raw}.png`;
+  }
+  const f = normalizePicFile(row.pic || row.smallPic || row.headerPic || row.icon);
+  return f ? `/public/res/ui/${f}` : "/public/res/ui/dj_50001.png";
+}
+
+const DEFAULT_KIND_DESCS = {
+  hero: "Chiến binh xuất trận trong đội hình chính",
+  hero_debris: "Ghép đủ số mảnh để triệu hồi hoặc đột phá Tướng",
+  treasure_debris: "Mảnh ghép Bảo Vật dùng hợp thành Sách / Thú Cưỡi tại Đoạt Bảo",
+  zhenjue_debris: "Mảnh ghép Yêu Hồn dùng hợp thành Yêu Hồn hoàn chỉnh",
+  pet: "Sủng Vật 2.0 hỗ trợ chiến đấu & kích hoạt Thiên Phú",
+  pet_debris: "Mảnh ghép Sủng Vật dùng triệu hồi & tăng sao Pet",
+  zhenjue: "Yêu Hồn khảm đội hình tăng kỹ năng & thuộc tính",
+  fashion: "Thời Trang nhân vật chính tăng thuộc tính toàn đội",
+  demon_fashion: "Trang phục Yêu Hóa v600 mở khóa kỹ năng & ngoại hình đặc biệt",
+  demon_debris: "Mảnh Yêu Hóa dùng kích hoạt & nâng bậc Yêu Hóa",
+  godindia_big: "Đại Thần Ấn khảm nạm tăng lực chiến & thuộc tính đội hình",
+  godindia_small: "Tiểu Thần Ấn khảm nạm bổ trợ chỉ số chiến đấu",
+  chip: "Yêu Đan Thần Vực lắp phi hành khí tăng chỉ số & hiệu ứng",
+  reborn_goods: "Nguyên liệu quý dùng cho tính năng Chuyển Sinh",
+  gift_box: "Rương quà / Gói tự chọn mở trong Túi đồ để nhận phần thưởng",
+  goods_prop: "Đạo cụ, đá cường hóa, bùa triệu hồi & nguyên liệu nâng cấp",
+  goods_gem: "Ngọc quý dùng nâng cấp & kích hoạt thuộc tính",
+  goods_pet_skill: "Sách kỹ năng / Thú Quyết học cho Sủng Vật 2.0",
+  goods_barrier: "Kết Giới / Chiến Văn tăng chỉ số chiến đấu",
+  goods: "Vật phẩm tiêu hao / tài nguyên nâng cấp trong túi đồ",
+  equip: "Trang bị chiến đấu tăng Công, Thủ, HP cho Tướng",
+  equip_weapon: "Trang bị Vũ Khí tăng Công kích cho Tướng",
+  equip_helmet: "Trang bị Mũ / Nón tăng Phòng thủ & Sinh lực cho Tướng",
+  equip_armor: "Trang bị Áo Giáp tăng Phòng thủ cho Tướng",
+  equip_accessory: "Trang bị Dây Chuyền / Bùa tăng Sinh lực & thuộc tính cho Tướng",
+  treasure: "Bảo Vật tăng chỉ số thuộc tính & kích duyên Tướng",
+  treasure_book: "Bảo Vật Sách (Yêu Tiên) tăng chỉ số & kích duyên Tướng",
+  treasure_mount: "Bảo Vật Thú Cưỡi (Ngự Giá) tăng chỉ số & kích duyên Tướng",
+};
+
+function resolveCatalogDesc(kindKey, row) {
+  const candidates = [row.intro, row.description, row.des, row.atkIntroTemplate, row.warfareDes];
+  for (const c of candidates) {
+    if (c === undefined || c === null) continue;
+    const cleaned = String(c)
+      .replace(/%s/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned && cleaned !== "0" && cleaned.toLowerCase() !== "null") {
+      return cleaned.slice(0, 160);
+    }
+  }
+  return DEFAULT_KIND_DESCS[kindKey] || "";
+}
+
+const _LUA_CATALOG_CACHE = new Map();
+function loadCatalogRows(luaFile, jsonFallback = null) {
+  const key = luaFile || jsonFallback;
+  if (_LUA_CATALOG_CACHE.has(key)) return _LUA_CATALOG_CACHE.get(key);
+  let rows = [];
+  if (luaFile) {
+    try {
+      const raw = loadCfg(luaFile);
+      if (typeof raw === "string") {
+        const parsed = parseLuaItemsTable(raw);
+        rows = Object.values(parsed || {});
+      }
+    } catch (_) {}
+  }
+  if (rows.length === 0 && jsonFallback) {
+    try {
+      const items = loadItems(jsonFallback) || {};
+      rows = Array.isArray(items) ? items : Object.values(items);
+    } catch (_) {}
+  }
+  _LUA_CATALOG_CACHE.set(key, rows);
+  return rows;
+}
+
+function normText(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "d")
+    .toLowerCase()
+    .trim();
+}
+
+let _modelNameIndex = null;
+function getModelNameIndex() {
+  if (_modelNameIndex) return _modelNameIndex;
+  const idx = new Map();
+  const sources = [
+    ["HeroModel.lua", "HeroModel.json"],
+    ["GoodsModel.lua", "GoodsModel.json"],
+    ["RebornGoodsModel.lua", null],
+    ["EquipModel.lua", "EquipModel.json"],
+    ["TreasureModel.lua", "TreasureModel.json"],
+    [null, "TreasureDebrisModel.json"],
+    ["PetModel.lua", null],
+    ["ZhenjueModel.lua", null],
+    ["FashionModel.lua", null],
+    ["DemonFashionModel.lua", null],
+    ["GodindiaBigModel.lua", null],
+    ["GodindiaSmallModel.lua", null],
+    ["GoddomainChipModel.lua", null],
+    ["WarfarespiritModel.lua", null],
+    ["GemModel.lua", null],
+  ];
+  for (const [luaFile, jsonFile] of sources) {
+    const list = loadCatalogRows(luaFile, jsonFile);
+    for (const row of list) {
+      if (!row || typeof row !== "object") continue;
+      const id = mp.safeInt(row.ID ?? row.Id ?? row.id, 0);
+      if (id > 0 && !idx.has(id)) {
+        const name = String(row.name || row.Name || "").trim();
+        if (name) idx.set(id, name);
+      }
+    }
+  }
+  _modelNameIndex = idx;
+  return idx;
+}
+
+export function resolveResourceName(rts, mid = 0) {
+  const r = mp.safeInt(rts, 0);
+  const m = mp.safeInt(mid, 0);
+  if ((r < 1200 || r === 2403 || r === 2404) && CURRENCY_NAME_MAP.has(r)) return CURRENCY_NAME_MAP.get(r);
+  if (m > 0) {
+    const found = getModelNameIndex().get(m);
+    if (found) return found;
+  }
+  return CURRENCY_NAME_MAP.get(r) || (m > 0 ? `Vật phẩm #${m}` : `Tài nguyên #${r}`);
+}
+
+export function normalizeResourceList(items) {
+  const MAX_SAFE_NUM = 9000000000000000; // 9e15 (supports 10^15 items/chests safely)
+  const out = [];
+  for (const r of Array.isArray(items) ? items : []) {
+    const rts = mp.safeInt(r.ResourceTypeSub ?? r.type, 0);
+    const mid = mp.safeInt(r.ModelId ?? r.modelId, 0);
+    const cnt = Math.min(MAX_SAFE_NUM, Math.max(1, mp.safeInt(r.Count ?? r.Num ?? r.count, 1)));
+    if (rts > 0 && cnt > 0) {
+      const name = String(r.Name || r.name || r.label || "").trim() || resolveResourceName(rts, mid);
+      out.push({ ResourceTypeSub: rts, ModelId: mid, Count: cnt, Num: cnt, Name: name });
+    }
+  }
+  return out;
+}
+
+export function mergeGlobalRewardsForPlayer(conn, playerId, currentRows) {
+  const campaigns = getGlobalRewardCampaigns(conn);
+  if (campaigns.length === 0) return { rows: currentRows, changed: false };
+  const serverId = mp.getPlayerServerId(conn, playerId);
+  const deliveredSt = mp.loadSharedState(conn, String(playerId), "admin_delivered_rewards", () => ({ ids: [] }));
+  const delivered = new Set(Array.isArray(deliveredSt.ids) ? deliveredSt.ids : []);
+  const existingIds = new Set((Array.isArray(currentRows) ? currentRows : []).map((r) => String(r.Id)));
+  const rows = Array.isArray(currentRows) ? [...currentRows] : [];
+  let changed = false;
+
+  for (const camp of campaigns) {
+    if (!camp || !camp.Id) continue;
+    if (camp.ServerId && mp.safeInt(camp.ServerId, 0) !== serverId) continue;
+    if (delivered.has(camp.Id)) continue;
+    delivered.add(camp.Id);
+    if (!existingIds.has(camp.Id)) {
+      rows.unshift({
+        Id: camp.Id,
+        Title: camp.Title || "Quà Hệ Thống",
+        Content: camp.Content || "",
+        SendTime: camp.SendTime || nowTs(),
+        ResourceList: camp.ResourceList || [],
+      });
+      existingIds.add(camp.Id);
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    mp.saveSharedState(conn, String(playerId), "admin_delivered_rewards", { ids: Array.from(delivered) });
+  }
+  return { rows, changed };
+}
+
+export function hasPendingGlobalRewards(conn, playerId) {
+  const campaigns = getGlobalRewardCampaigns(conn);
+  if (campaigns.length === 0) return false;
+  const serverId = mp.getPlayerServerId(conn, playerId);
+  const deliveredSt = mp.loadSharedState(conn, String(playerId), "admin_delivered_rewards", () => ({ ids: [] }));
+  const delivered = new Set(Array.isArray(deliveredSt.ids) ? deliveredSt.ids : []);
+  return campaigns.some(
+    (c) => c && c.Id && (!c.ServerId || mp.safeInt(c.ServerId, 0) === serverId) && !delivered.has(c.Id)
+  );
+}
+
+export function mergeGlobalEmailsForPlayer(conn, playerId, currentRows) {
+  const campaigns = getGlobalEmailCampaigns(conn);
+  if (campaigns.length === 0) return { rows: currentRows, changed: false };
+  const serverId = mp.getPlayerServerId(conn, playerId);
+  const deliveredSt = mp.loadSharedState(conn, String(playerId), "admin_delivered_emails", () => ({ ids: [] }));
+  const delivered = new Set(Array.isArray(deliveredSt.ids) ? deliveredSt.ids : []);
+  const existingIds = new Set((Array.isArray(currentRows) ? currentRows : []).map((r) => String(r.Id)));
+  const rows = Array.isArray(currentRows) ? [...currentRows] : [];
+  let changed = false;
+
+  for (const camp of campaigns) {
+    if (!camp || !camp.Id) continue;
+    if (camp.ServerId && mp.safeInt(camp.ServerId, 0) !== serverId) continue;
+    if (delivered.has(camp.Id)) continue;
+    delivered.add(camp.Id);
+    if (!existingIds.has(camp.Id)) {
+      rows.unshift({
+        Id: camp.Id,
+        Type: mp.safeInt(camp.Type, 1),
+        Title: camp.Title || "Thư Hệ Thống",
+        Content: camp.Content || "",
+        SendTime: camp.SendTime || nowTs(),
+        IsRead: false,
+      });
+      existingIds.add(camp.Id);
+    }
+    changed = true;
+  }
+
+  if (changed) {
+    mp.saveSharedState(conn, String(playerId), "admin_delivered_emails", { ids: Array.from(delivered) });
+  }
+  return { rows: rows.slice(0, 80), changed };
+}
+
+export function hasPendingGlobalEmails(conn, playerId) {
+  const campaigns = getGlobalEmailCampaigns(conn);
+  if (campaigns.length === 0) return false;
+  const serverId = mp.getPlayerServerId(conn, playerId);
+  const deliveredSt = mp.loadSharedState(conn, String(playerId), "admin_delivered_emails", () => ({ ids: [] }));
+  const delivered = new Set(Array.isArray(deliveredSt.ids) ? deliveredSt.ids : []);
+  return campaigns.some(
+    (c) => c && c.Id && (!c.ServerId || mp.safeInt(c.ServerId, 0) === serverId) && !delivered.has(c.Id)
+  );
+}
+
+export function sendRewardMail(conn, payload) {
+  const target = String(payload.target || "ALL").trim(); // "ALL", "S1", "S2", "S3"..., or specific player_id
+  const title = String(payload.title || "Quà Từ Admin").trim().slice(0, 100);
+  const content = String(payload.content || "Chúc bạn chơi game vui vẻ!").trim().slice(0, 1000);
+  const resources = normalizeResourceList(payload.resources);
+  if (resources.length === 0) {
+    throw new Error("Vui lòng thêm ít nhất 1 phần thưởng!");
+  }
+  const now = nowTs();
+  const giftId = nextNumericEntityId("88");
+  const entry = {
+    Id: giftId,
+    Title: title,
+    Content: content,
+    SendTime: now,
+    ResourceList: resources,
+  };
+
+  const serverMatch = /^S(\d+)$/i.exec(target);
+  if (target === "ALL" || serverMatch) {
+    const serverId = serverMatch ? mp.safeInt(serverMatch[1], 0) : 0;
+    const normalizedTarget = serverId > 0 ? `S${serverId}` : "ALL";
+    const campaigns = getGlobalRewardCampaigns(conn);
+    campaigns.unshift({ ...entry, ServerId: serverId, TargetLabel: normalizedTarget });
+    // Keep up to 50 recent global campaigns
+    saveGlobalRewardCampaigns(conn, campaigns.slice(0, 50));
+
+    // Deliver lazily via mergeGlobalRewardsForPlayer() + computeRedDotInfo() on next RPC/login
+    // so global campaigns require only 1 atomic Turso write (never partially fails across N players).
+    const cntRow = conn
+      .execute(
+        serverId > 0
+          ? "SELECT player_id FROM players WHERE server_id = ?"
+          : "SELECT player_id FROM players",
+        serverId > 0 ? [serverId] : []
+      )
+      .fetchall();
+    let count = 0;
+    for (const p of cntRow) {
+      const pid = String(p.player_id || "");
+      if (!mp.isBotPlayerId(pid)) count++;
+    }
+    return { giftId, deliveredCount: count, global: true, target: normalizedTarget };
+  }
+
+  // Specific player
+  const pRow = mp.getPlayerRow(conn, target);
+  if (!pRow) throw new Error(`Không tìm thấy người chơi: ${target}`);
+  const curRows = mp.loadSharedState(conn, target, "reward_center", () => []);
+  const arr = Array.isArray(curRows) ? curRows : [];
+  arr.unshift(entry);
+  mp.saveSharedState(conn, target, "reward_center", arr);
+  return { giftId, deliveredCount: 1, global: false, target: pRow.player_name || target };
+}
+
+export function deleteGlobalRewardCampaign(conn, giftId) {
+  const id = String(giftId || "").trim();
+  const list = getGlobalRewardCampaigns(conn).filter((c) => c.Id !== id);
+  saveGlobalRewardCampaigns(conn, list);
+  return list;
+}
+
+export function sendSystemEmail(conn, payload) {
+  const target = String(payload.target || "ALL").trim();
+  const title = String(payload.title || "Thư Hệ Thống").trim().slice(0, 100);
+  const content = String(payload.content || "").trim().slice(0, 1500);
+  const mailType = mp.safeInt(payload.type, 1); // 1 = System, 2 = Battle, 3 = Activity
+  if (!content) throw new Error("Nội dung thư không được để trống!");
+
+  const now = nowTs();
+  const mailId = nextNumericEntityId("88");
+  const mailObj = {
+    Id: mailId,
+    Type: mailType,
+    Title: title,
+    Content: content,
+    SendTime: now,
+    IsRead: false,
+  };
+
+  const serverMatch = /^S(\d+)$/i.exec(target);
+  if (target === "ALL" || serverMatch) {
+    const serverId = serverMatch ? mp.safeInt(serverMatch[1], 0) : 0;
+    const normalizedTarget = serverId > 0 ? `S${serverId}` : "ALL";
+    const campaigns = getGlobalEmailCampaigns(conn);
+    campaigns.unshift({ ...mailObj, ServerId: serverId, TargetLabel: normalizedTarget });
+    // Keep up to 50 recent global email campaigns (O(1) atomic Turso write, delivered lazily on fetch)
+    saveGlobalEmailCampaigns(conn, campaigns.slice(0, 50));
+
+    const cntRows = conn
+      .execute(
+        serverId > 0 ? "SELECT player_id FROM players WHERE server_id = ?" : "SELECT player_id FROM players",
+        serverId > 0 ? [serverId] : []
+      )
+      .fetchall();
+    let count = 0;
+    for (const r of cntRows) {
+      if (!mp.isBotPlayerId(String(r.player_id || ""))) count++;
+    }
+    return { mailId, deliveredCount: count, global: true, target: normalizedTarget };
+  }
+
+  const pRow = mp.getPlayerRow(conn, target);
+  if (!pRow) throw new Error(`Không tìm thấy người chơi: ${target}`);
+  const pid = String(pRow.player_id);
+  const cur = mp.loadSharedState(conn, pid, "player_email", () => []);
+  const arr = Array.isArray(cur) ? cur : [];
+  arr.unshift(mailObj);
+  mp.saveSharedState(conn, pid, "player_email", arr.slice(0, 80));
+  return { mailId, deliveredCount: 1, global: false, target: pRow.player_name || pid };
+}
+
+// ---------------------------------------------------------------------------
+// Players Moderation (Inspect, Ban/Unban, Delete — NO stat editing allowed)
+// ---------------------------------------------------------------------------
+
+export function getBannedPlayers(conn) {
+  if (!conn) return {};
+  const cKey = _globalFeatureCacheKey("admin_banned_players");
+  if (_adminReadCache.banned.key === cKey && _adminReadCache.banned.value) {
+    return _adminReadCache.banned.value;
+  }
+  const raw = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_banned_players", () => ({}));
+  const map = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  _adminReadCache.banned = { key: cKey, value: map };
+  return map;
+}
+
+export function getBanInfo(conn, playerId) {
+  const pid = String(playerId || "").trim();
+  if (!pid || !conn) return null;
+  const map = getBannedPlayers(conn);
+  return map[pid] || null;
+}
+
+export function setPlayerBan(conn, payload = {}) {
+  const pid = String(payload.player_id || "").trim();
+  if (!pid) throw new Error("Thiếu player_id!");
+  const pRow = mp.getPlayerRow(conn, pid);
+  if (!pRow) throw new Error("Không tìm thấy người chơi!");
+  const banned = Boolean(payload.banned);
+  const reason = String(payload.reason || "").trim().slice(0, 200);
+  const map = { ...getBannedPlayers(conn) };
+  if (banned) {
+    map[pid] = {
+      bannedAt: nowTs(),
+      reason: reason || "Vi phạm quy định máy chủ",
+      player_name: String(pRow.player_name || ""),
+    };
+    conn.execute("DELETE FROM sessions WHERE player_id = ?", [pid]);
+  } else {
+    delete map[pid];
+  }
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_banned_players", map);
+  return { ok: true, player_id: pid, banned, reason: map[pid]?.reason || "" };
+}
+
+export function deletePlayerAdmin(conn, payload = {}) {
+  const pid = String(payload.player_id || "").trim();
+  if (!pid) throw new Error("Thiếu player_id!");
+  if (mp.isBotPlayerId(pid)) throw new Error("Không thể xóa Bot hệ thống!");
+  const pRow = mp.getPlayerRow(conn, pid);
+  if (!pRow) throw new Error("Không tìm thấy người chơi!");
+  const tables = [
+    "player_heroes",
+    "player_slots",
+    "player_equips",
+    "player_treasures",
+    "player_goods",
+    "player_guides",
+    "player_battle_nodes",
+    "player_chapters",
+    "player_feature_state",
+    "sessions",
+    "players",
+  ];
+  for (const tbl of tables) {
+    conn.execute(`DELETE FROM "${tbl}" WHERE player_id = ?`, [pid]);
+  }
+  const map = { ...getBannedPlayers(conn) };
+  if (map[pid]) {
+    delete map[pid];
+    mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_banned_players", map);
+  }
+  return { ok: true, player_id: pid, deleted: true };
+}
+
+export function setPlayerVipAdmin(conn, payload = {}) {
+  const pid = String(payload.player_id || payload.playerId || "").trim();
+  if (!pid) throw new Error("Thiếu player_id!");
+  if (mp.isBotPlayerId(pid)) throw new Error("Không thể chỉnh VIP cho Bot hệ thống!");
+  const pRow = mp.getPlayerRow(conn, pid);
+  if (!pRow) throw new Error("Không tìm thấy người chơi!");
+  const maxVip = ADMIN_VIP_EXP_THRESHOLDS.length - 1;
+  const targetVip = Math.max(0, Math.min(maxVip, mp.safeInt(payload.vip, 0)));
+  const vipBefore = mp.safeInt(pRow.vip, 0);
+  const targetExp = ADMIN_VIP_EXP_THRESHOLDS[targetVip] ?? 0;
+
+  conn.execute("UPDATE players SET vip = ? WHERE player_id = ?", [targetVip, pid]);
+  const chargeState = mp.loadSharedState(conn, pid, "player_charge_events", () => ({
+    Orders: [],
+    PendingOrders: {},
+    OrderHistory: [],
+    FirstUsedProducts: [],
+    VipEXP: 0,
+    TotalChargePoint: 0,
+  }));
+  chargeState.VipEXP = targetExp;
+  mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+
+  return {
+    ok: true,
+    player_id: pid,
+    player_name: String(pRow.player_name || pid),
+    vipBefore,
+    vipAfter: targetVip,
+    vipExp: targetExp,
+  };
+}
+
+export async function resetPlayerPasswordAdmin(conn, payload = {}) {
+  const pid = String(payload.player_id || payload.playerId || "").trim();
+  const newPassword = String(payload.new_password ?? payload.newPassword ?? "").trim();
+  const revokeSessions = payload.revoke_sessions !== false && payload.revokeSessions !== false;
+  if (!pid) throw new Error("Thiếu player_id!");
+  if (mp.isBotPlayerId(pid)) throw new Error("Không thể đặt lại mật khẩu cho Bot hệ thống!");
+  if (!newPassword || newPassword.length < 4) {
+    throw new Error("Mật khẩu mới phải có ít nhất 4 ký tự!");
+  }
+  if (newPassword.length > 64) {
+    throw new Error("Mật khẩu mới tối đa 64 ký tự!");
+  }
+  const pRow = mp.getPlayerRow(conn, pid);
+  if (!pRow) throw new Error("Không tìm thấy người chơi!");
+  const accountId = String(pRow.account_id || "").trim();
+  if (!accountId) throw new Error("Nhân vật này không liên kết tài khoản hợp lệ!");
+  const accRow = conn
+    .execute("SELECT account_id, account_key FROM accounts WHERE account_id = ?", [accountId])
+    .fetchone();
+  if (!accRow) throw new Error("Không tìm thấy tài khoản gốc trong hệ thống!");
+
+  const [newSalt, newHash] = await hashPwFastAsync(newPassword);
+  conn.execute(
+    "UPDATE accounts SET pw_salt = ?, pw_hash = ?, handoff_token = '' WHERE account_id = ?",
+    [newSalt, newHash, accountId]
+  );
+
+  let revokedSessions = 0;
+  if (revokeSessions) {
+    const sessCntRow = conn
+      .execute("SELECT COUNT(*) AS cnt FROM sessions WHERE account_id = ?", [accountId])
+      .fetchone();
+    revokedSessions = mp.safeInt(sessCntRow?.cnt ?? sessCntRow?.[0], 0);
+    conn.execute("DELETE FROM sessions WHERE account_id = ?", [accountId]);
+  }
+
+  return {
+    ok: true,
+    player_id: pid,
+    player_name: String(pRow.player_name || pid),
+    account_id: accountId,
+    account_key: String(accRow.account_key || accRow[1] || ""),
+    revoked_sessions: revokedSessions,
+  };
+}
+
+export function getPlayerSummaryAdmin(conn, playerId) {
+  const pid = String(playerId || "").trim();
+  if (!pid) throw new Error("Thiếu player_id!");
+  if (mp.isBotPlayerId(pid)) throw new Error("Không hỗ trợ xem tóm tắt Bot hệ thống!");
+
+  const pRow = conn
+    .execute(
+      `SELECT p.*, a.account_key, a.phone, a.created_at AS acc_created_at, a.last_login_at AS acc_last_login_at
+       FROM players p
+       LEFT JOIN accounts a ON a.account_id = p.account_id
+       WHERE p.player_id = ?`,
+      [pid]
+    )
+    .fetchone();
+  if (!pRow) throw new Error("Không tìm thấy người chơi!");
+
+  const accountId = String(pRow.account_id || "");
+  const serverId = mp.safeInt(pRow.server_id, 1);
+  const banMap = getBannedPlayers(conn);
+  const ban = banMap[pid] || null;
+  const chatMod = getChatModeration(conn);
+  const mute = (chatMod.muted || {})[pid] || null;
+
+  const maxChRow = conn
+    .execute("SELECT MAX(chapter_id) AS max_ch FROM player_chapters WHERE player_id = ?", [pid])
+    .fetchone();
+  const heroCntRow = conn
+    .execute("SELECT COUNT(*) AS cnt FROM player_heroes WHERE player_id = ?", [pid])
+    .fetchone();
+  const equipCntRow = conn
+    .execute("SELECT COUNT(*) AS cnt FROM player_equips WHERE player_id = ?", [pid])
+    .fetchone();
+  const treasureCntRow = conn
+    .execute("SELECT COUNT(*) AS cnt FROM player_treasures WHERE player_id = ?", [pid])
+    .fetchone();
+  const goodsCntRow = conn
+    .execute("SELECT COUNT(*) AS cnt FROM player_goods WHERE player_id = ? AND num > 0", [pid])
+    .fetchone();
+  const sessCntRow = accountId
+    ? conn.execute("SELECT COUNT(*) AS cnt FROM sessions WHERE account_id = ?", [accountId]).fetchone()
+    : null;
+
+  const siblings = accountId
+    ? conn
+        .execute(
+          "SELECT player_id, player_name, server_id, lv, vip, fap FROM players WHERE account_id = ? ORDER BY server_id ASC",
+          [accountId]
+        )
+        .fetchall()
+        .filter((s) => String(s.player_name || "").trim() !== "")
+        .map((s) => ({
+          player_id: String(s.player_id || ""),
+          player_name: String(s.player_name || ""),
+          server_id: mp.safeInt(s.server_id, 1),
+          lv: mp.safeInt(s.lv, 1),
+          vip: mp.safeInt(s.vip, 0),
+          fap: mp.safeInt(s.fap, 0),
+        }))
+    : [];
+
+  const featMap = {};
+  for (const r of conn
+    .execute(
+      "SELECT feature, data_json FROM player_feature_state WHERE player_id = ? AND feature IN ('gems','pet','zhenjue','warfarespirit','player_charge_events')",
+      [pid]
+    )
+    .fetchall()) {
+    try {
+      featMap[String(r.feature || r[0])] = JSON.parse(String(r.data_json || r[1] || "{}"));
+    } catch {
+      featMap[String(r.feature || r[0])] = {};
+    }
+  }
+
+  let guildName = "";
+  try {
+    const reg = mp.loadGuildRegistry(conn, serverId);
+    const guildsMap = reg?.guilds && typeof reg.guilds === "object" ? reg.guilds : {};
+    for (const g of Object.values(guildsMap)) {
+      if (!g || typeof g !== "object") continue;
+      if (
+        String(g.LeaderId || "") === pid ||
+        (Array.isArray(g.Members) && g.Members.some((m) => String(m?.PlayerId || "") === pid))
+      ) {
+        guildName = String(g.Name || "").trim();
+        break;
+      }
+    }
+  } catch {
+    guildName = "";
+  }
+
+  const slotRows = conn
+    .execute(
+      `SELECT s.slot_id, h.hero_model_id, h.lv, h.step
+       FROM player_slots s
+       JOIN player_heroes h ON h.id = s.hero_id
+       WHERE s.player_id = ? AND s.hero_id != ''
+       ORDER BY s.slot_id ASC
+       LIMIT 6`,
+      [pid]
+    )
+    .fetchall();
+  const heroCatalogName = (modelId) => {
+    const cfg = HERO_MODELS?.[modelId] || HERO_MODELS?.[String(modelId)];
+    return String(cfg?.name || cfg?.Name || `Tướng #${modelId}`);
+  };
+  const formationHeroes = slotRows.map((sr) => {
+    const mid = mp.safeInt(sr.hero_model_id, 0);
+    return {
+      slot_id: mp.safeInt(sr.slot_id, 0),
+      model_id: mid,
+      name: heroCatalogName(mid),
+      lv: mp.safeInt(sr.lv, 1),
+      step: mp.safeInt(sr.step, 0),
+    };
+  });
+
+  const gemArr = Array.isArray(featMap.gems?.GemInfo) ? featMap.gems.GemInfo : [];
+  const petArr = Array.isArray(featMap.pet?.Pets) ? featMap.pet.Pets : [];
+  const zhenjueArr = Array.isArray(featMap.zhenjue?.Items) ? featMap.zhenjue.Items : [];
+  const wsArr = Array.isArray(featMap.warfarespirit?.Items) ? featMap.warfarespirit.Items : [];
+
+  return {
+    player_id: pid,
+    player_name: String(pRow.player_name || ""),
+    server_id: serverId,
+    account_id: accountId,
+    account_key: String(pRow.account_key || ""),
+    phone: String(pRow.phone || ""),
+    created_at: mp.safeInt(pRow.acc_created_at, 0),
+    last_login_at: Math.max(mp.safeInt(pRow.last_login_time, 0), mp.safeInt(pRow.acc_last_login_at, 0)),
+    active_sessions: mp.safeInt(sessCntRow?.cnt ?? sessCntRow?.[0], 0),
+    sibling_characters: siblings,
+    guild_name: guildName,
+    lv: mp.safeInt(pRow.lv, 1),
+    vip: mp.safeInt(pRow.vip, 0),
+    vip_exp: mp.safeInt(featMap.player_charge_events?.VipEXP, 0),
+    fap: mp.safeInt(pRow.fap, 0),
+    max_chapter: Math.max(1, mp.safeInt(maxChRow?.max_ch ?? maxChRow?.[0], 11) - 10),
+    star_count: mp.safeInt(pRow.star_count, 0),
+    diamond: mp.safeInt(pRow.diamond, 0),
+    gold: mp.safeInt(pRow.gold, 0),
+    hero_exp: mp.safeInt(pRow.hero_exp, 0),
+    hero_coin: mp.safeInt(pRow.hero_coin, 0),
+    pvp_coin: mp.safeInt(pRow.pvp_coin, 0),
+    vit: mp.safeInt(pRow.vit, 0),
+    sta: mp.safeInt(pRow.sta, 0),
+    counts: {
+      heroes: mp.safeInt(heroCntRow?.cnt ?? heroCntRow?.[0], 0),
+      equips: mp.safeInt(equipCntRow?.cnt ?? equipCntRow?.[0], 0),
+      treasures: mp.safeInt(treasureCntRow?.cnt ?? treasureCntRow?.[0], 0),
+      goods: mp.safeInt(goodsCntRow?.cnt ?? goodsCntRow?.[0], 0),
+      gems: gemArr.length,
+      pets: petArr.length,
+      zhenjues: zhenjueArr.length,
+      warfarespirit: wsArr.length,
+    },
+    formation_heroes: formationHeroes,
+    banned: Boolean(ban),
+    ban_reason: ban?.reason || "",
+    chat_muted: Boolean(mute),
+    chat_mute_until: mute ? mp.safeInt(mute.untilTs, 0) : null,
+    chat_mute_reason: mute?.reason || "",
+  };
+}
+
+export function cleanupUnnamedAccounts(conn) {
+  const rows = conn
+    .execute(
+      `SELECT player_id, account_id FROM players WHERE TRIM(COALESCE(player_name, '')) = ''`
+    )
+    .fetchall();
+
+  const targets = rows.filter((r) => {
+    const pid = String(r.player_id || "");
+    return pid && !mp.isBotPlayerId(pid);
+  });
+
+  if (targets.length === 0) {
+    return { deletedPlayers: 0, deletedAccounts: 0 };
+  }
+
+  const playerTables = [
+    "player_heroes",
+    "player_slots",
+    "player_equips",
+    "player_treasures",
+    "player_goods",
+    "player_guides",
+    "player_battle_nodes",
+    "player_chapters",
+    "player_feature_state",
+    "sessions",
+    "players",
+  ];
+
+  const candidateAccounts = new Set();
+  for (const r of targets) {
+    const pid = String(r.player_id || "");
+    const accId = String(r.account_id || "");
+    if (accId) candidateAccounts.add(accId);
+    for (const tbl of playerTables) {
+      conn.execute(`DELETE FROM "${tbl}" WHERE player_id = ?`, [pid]);
+    }
+  }
+
+  let deletedAccounts = 0;
+  for (const accId of candidateAccounts) {
+    const rem = conn
+      .execute("SELECT COUNT(*) AS cnt FROM players WHERE account_id = ?", [accId])
+      .fetchone();
+    const cnt = Number(rem?.cnt ?? rem?.[0] ?? 0);
+    if (cnt === 0) {
+      conn.execute("DELETE FROM accounts WHERE account_id = ?", [accId]);
+      deletedAccounts += 1;
+    }
+  }
+
+  return { deletedPlayers: targets.length, deletedAccounts };
+}
+
+export function listRealPlayers(conn, search = "") {
+  const q = String(search || "").trim().toLowerCase();
+  const banMap = getBannedPlayers(conn);
+  const chatMod = getChatModeration(conn);
+  const mutedMap = chatMod.muted || {};
+  const rows = conn
+    .execute(
+      `SELECT p.player_id, p.account_id, p.player_name, p.server_id, p.lv, p.vip, p.fap, p.diamond, p.gold,
+              p.hero_exp, p.hero_coin, p.pvp_coin, p.vit, p.sta, p.star_count, p.last_login_time,
+              a.account_key, a.created_at AS acc_created_at, a.last_login_at AS acc_last_login_at,
+              COALESCE((SELECT MAX(chapter_id) FROM player_chapters c WHERE c.player_id = p.player_id), 11) AS max_ch,
+              COALESCE((SELECT COUNT(*) FROM player_heroes h WHERE h.player_id = p.player_id), 0) AS hero_cnt,
+              COALESCE((SELECT COUNT(*) FROM player_equips e WHERE e.player_id = p.player_id), 0) AS equip_cnt
+       FROM players p
+       LEFT JOIN accounts a ON a.account_id = p.account_id
+       ORDER BY p.fap DESC, p.lv DESC`
+    )
+    .fetchall();
+
+  const out = [];
+  for (const r of rows) {
+    const pid = String(r.player_id || "");
+    if (mp.isBotPlayerId(pid)) continue;
+    const name = String(r.player_name || "").trim();
+    if (!name) continue;
+    const accKey = String(r.account_key || "").trim();
+    if (
+      q &&
+      !name.toLowerCase().includes(q) &&
+      !pid.toLowerCase().includes(q) &&
+      !accKey.toLowerCase().includes(q)
+    ) {
+      continue;
+    }
+    const ban = banMap[pid] || null;
+    const mute = mutedMap[pid] || null;
+    out.push({
+      player_id: pid,
+      account_id: String(r.account_id || ""),
+      account_key: accKey,
+      player_name: name,
+      server_id: mp.safeInt(r.server_id, 1),
+      lv: mp.safeInt(r.lv, 1),
+      vip: mp.safeInt(r.vip, 0),
+      fap: mp.safeInt(r.fap, 0),
+      diamond: mp.safeInt(r.diamond, 0),
+      gold: mp.safeInt(r.gold, 0),
+      hero_exp: mp.safeInt(r.hero_exp, 0),
+      hero_coin: mp.safeInt(r.hero_coin, 0),
+      pvp_coin: mp.safeInt(r.pvp_coin, 0),
+      vit: mp.safeInt(r.vit, 0),
+      sta: mp.safeInt(r.sta, 0),
+      star_count: mp.safeInt(r.star_count, 0),
+      max_chapter: Math.max(1, mp.safeInt(r.max_ch, 11) - 10),
+      hero_count: mp.safeInt(r.hero_cnt, 0),
+      equip_count: mp.safeInt(r.equip_cnt, 0),
+      created_at: mp.safeInt(r.acc_created_at, 0),
+      last_login_at: Math.max(mp.safeInt(r.last_login_time, 0), mp.safeInt(r.acc_last_login_at, 0)),
+      banned: Boolean(ban),
+      ban_reason: ban?.reason || "",
+      chat_muted: Boolean(mute),
+      chat_mute_until: mute ? mp.safeInt(mute.untilTs, 0) : null,
+      chat_mute_reason: mute?.reason || "",
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Catalog Search (Heroes, Goods, Equips, Treasures from CONFIG_BUNDLE)
+// ---------------------------------------------------------------------------
+
+export function searchCatalog(kind = "all", query = "", limit = 500) {
+  const rawQ = String(query || "").trim();
+  const qNorm = normText(rawQ);
+  const k = String(kind || "all").toLowerCase();
+  const isHeroDebrisRow = (row, id) => {
+    const t = mp.safeInt(row.typeID, 0);
+    return t === 1501 || (id >= 15010000 && id < 15020000);
+  };
+  const isZhenjueDebrisRow = (row, id) => {
+    const t = mp.safeInt(row.typeID, 0);
+    return t === 1505 || t === 1506 || (id >= 15050000 && id < 15070000);
+  };
+  const isPetDebrisRow = (row, id) => {
+    const t = mp.safeInt(row.typeID, 0);
+    return t === 1507 || (id >= 15070000 && id < 15080000);
+  };
+  const isDemonDebrisRow = (row, id) => {
+    const t = mp.safeInt(row.typeID, 0);
+    return t === 1508 || (id >= 15080000 && id < 15090000);
+  };
+  const GIFT_BOX_TYPES = new Set([1601, 1602, 1603, 1606, 1607, 1608]);
+  const isGiftBoxRow = (row) => GIFT_BOX_TYPES.has(mp.safeInt(row.typeID, 0));
+  const isGemRow = (row) => mp.safeInt(row.typeID, 0) === 1604;
+  const isPropRow = (row) => mp.safeInt(row.typeID, 0) === 1605;
+  const isPetSkillRow = (row) => mp.safeInt(row.typeID, 0) === 1614;
+  const isBarrierRow = (row) => mp.safeInt(row.typeID, 0) === 1615;
+  const isAnyDebrisRow = (row, id) =>
+    isHeroDebrisRow(row, id) || isZhenjueDebrisRow(row, id) || isPetDebrisRow(row, id) || isDemonDebrisRow(row, id);
+
+  const map = {
+    // 1. Trang bị (chia 4 loại)
+    equip_weapon: { lua: "EquipModel.lua", file: "EquipModel.json", rts: 1301, badge: "Vũ Khí", icon: "⚔️", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1301 },
+    equip_helmet: { lua: "EquipModel.lua", file: "EquipModel.json", rts: 1302, badge: "Mũ / Nón", icon: "🪖", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1302 },
+    equip_armor: { lua: "EquipModel.lua", file: "EquipModel.json", rts: 1303, badge: "Áo Giáp", icon: "🛡️", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1303 },
+    equip_accessory: { lua: "EquipModel.lua", file: "EquipModel.json", rts: 1304, badge: "Dây Chuyền", icon: "📿", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1304 },
+    // 2. Bảo vật (chia 2 loại)
+    treasure_book: { lua: "TreasureModel.lua", file: "TreasureModel.json", rts: 1401, badge: "Sách Bảo Vật", icon: "📜", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1401 },
+    treasure_mount: { lua: "TreasureModel.lua", file: "TreasureModel.json", rts: 1402, badge: "Thú Cưỡi", icon: "🐎", priority: 2, filter: (row) => mp.safeInt(row.typeID, 0) === 1402 },
+    // 3. Tướng, Sủng vật, Yêu Hồn
+    hero: { lua: "HeroModel.lua", file: "HeroModel.json", rts: 1201, badge: "Tướng", icon: "🦸", priority: 1, filter: (row) => mp.safeInt(row.specialType, 0) === 0 },
+    pet: { lua: "PetModel.lua", file: null, rts: 2401, badge: "Sủng Vật", icon: "🐾", priority: 2 },
+    zhenjue: { lua: "ZhenjueModel.lua", file: null, rts: 1801, badge: "Yêu Hồn", icon: "🔮", priority: 2 },
+    // 4. Thời trang & Yêu hóa
+    fashion: { lua: "FashionModel.lua", file: null, rts: 1901, badge: "Thời Trang", icon: "👘", priority: 3 },
+    demon_fashion: { lua: "DemonFashionModel.lua", file: null, rts: 2901, badge: "Yêu Hóa", icon: "👹", priority: 3 },
+    // 5. Thần Ấn, Thần Vực, Chuyển Sinh
+    godindia_big: { lua: "GodindiaBigModel.lua", file: null, rts: 3000, badge: "Đại Thần Ấn", icon: "🔱", priority: 3 },
+    godindia_small: { lua: "GodindiaSmallModel.lua", file: null, rts: 3001, badge: "Tiểu Thần Ấn", icon: "💠", priority: 3 },
+    chip: { lua: "GoddomainChipModel.lua", file: null, rts: 2801, badge: "Yêu Đan", icon: "💎", priority: 3 },
+    warfarespirit: { lua: "WarfarespiritModel.lua", file: null, rts: 2502, badge: "Linh Châu (Kết Giới)", icon: "🔮", priority: 3 },
+    gem: { lua: "GemModel.lua", file: null, rts: 2000, badge: "Bảo Thạch", icon: "💠", priority: 3 },
+    reborn_goods: { lua: "RebornGoodsModel.lua", file: null, rts: 2701, badge: "VL Chuyển Sinh", icon: "🎎", priority: 3 },
+    // 6. Mảnh ghép (5 loại)
+    hero_debris: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1501, badge: "Mảnh Tướng", icon: "🧩", priority: 4, filter: isHeroDebrisRow },
+    treasure_debris: { lua: null, file: "TreasureDebrisModel.json", rts: 1503, badge: "Mảnh Bảo Vật", icon: "🧩", priority: 4 },
+    zhenjue_debris: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1505, badge: "Mảnh Yêu Hồn", icon: "🔮", priority: 4, filter: isZhenjueDebrisRow },
+    pet_debris: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1507, badge: "Mảnh Sủng Vật", icon: "🐾", priority: 4, filter: isPetDebrisRow },
+    demon_debris: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1508, badge: "Mảnh Yêu Hóa", icon: "👹", priority: 4, filter: isDemonDebrisRow },
+    // 7. Rương & Vật phẩm (chia 5 nhóm rõ ràng)
+    gift_box: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1602, badge: "Rương / Gói Quà", icon: "🎁", priority: 4, filter: isGiftBoxRow },
+    goods_prop: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1605, badge: "Đạo Cụ", icon: "🎒", priority: 4, filter: isPropRow },
+    goods_gem: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1604, badge: "Ngọc", icon: "💠", priority: 5, filter: isGemRow },
+    goods_barrier: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1615, badge: "Kết Giới", icon: "🔰", priority: 5, filter: isBarrierRow },
+    goods_pet_skill: { lua: "GoodsModel.lua", file: "GoodsModel.json", rts: 1614, badge: "Sách KN Pet", icon: "📘", priority: 6, filter: isPetSkillRow },
+    goods_other: {
+      lua: "GoodsModel.lua",
+      file: "GoodsModel.json",
+      rts: 1605,
+      badge: "Vật Phẩm",
+      icon: "🎒",
+      priority: 6,
+      filter: (row, id) =>
+        !isAnyDebrisRow(row, id) &&
+        !isGiftBoxRow(row) &&
+        !isPropRow(row) &&
+        !isGemRow(row) &&
+        !isBarrierRow(row) &&
+        !isPetSkillRow(row),
+    },
+  };
+
+  const groups = {
+    equip: ["equip_weapon", "equip_helmet", "equip_armor", "equip_accessory"],
+    treasure: ["treasure_book", "treasure_mount"],
+    fashion_all: ["fashion", "demon_fashion"],
+    godindia: ["godindia_big", "godindia_small"],
+    god_system: ["godindia_big", "godindia_small", "chip", "reborn_goods"],
+    debris: ["hero_debris", "treasure_debris", "zhenjue_debris", "pet_debris", "demon_debris"],
+    goods: ["gift_box", "goods_prop", "goods_gem", "goods_barrier", "goods_pet_skill", "goods_other"],
+  };
+
+  let targets;
+  if (k === "all") {
+    targets = Object.entries(map);
+  } else if (groups[k]) {
+    targets = groups[k].map((sub) => [sub, map[sub]]);
+  } else {
+    targets = map[k] ? [[k, map[k]]] : [];
+  }
+  const scored = [];
+
+  if (k === "all" || k === "currency") {
+    for (const c of CURRENCY_CATALOG) {
+      const n = normText(c.name);
+      const dNorm = normText(c.desc || "");
+      if (qNorm && !n.includes(qNorm) && !dNorm.includes(qNorm) && !String(c.rts).includes(rawQ)) continue;
+      const score = !qNorm ? 100 + c.quality : n === qNorm ? 1000 : n.startsWith(qNorm) ? 600 : 250;
+      scored.push({
+        score,
+        item: {
+          id: 0,
+          name: c.name,
+          rts: c.rts,
+          quality: c.quality,
+          kind: "currency",
+          badge: c.badge,
+          icon: "💎",
+          iconUrl: c.iconUrl,
+          desc: c.desc,
+        },
+      });
+    }
+  }
+
+  for (const [kindKey, spec] of targets) {
+    const list = loadCatalogRows(spec.lua, spec.file);
+    for (const row of list) {
+      if (!row || typeof row !== "object") continue;
+      const id = mp.safeInt(row.ID ?? row.Id ?? row.id, 0);
+      if (id <= 0) continue;
+      if (spec.filter && !spec.filter(row, id)) continue;
+      const name = String(row.name || row.Name || `#${id}`).trim();
+      const n = normText(name);
+      const bNorm = normText(spec.badge || "");
+      if (qNorm && !n.includes(qNorm) && !bNorm.includes(qNorm) && !String(id).includes(rawQ)) continue;
+      const rowTypeId = mp.safeInt(row.typeID, 0);
+      const rts =
+        spec.rts === 2401 || spec.rts === 1801 || spec.rts === 1901 || spec.rts === 2000 || spec.rts === 2502 || spec.rts === 2801 || spec.rts === 2901 || spec.rts === 3000 || spec.rts === 3001
+          ? spec.rts
+          : rowTypeId || spec.rts;
+      const quality = mp.safeInt(row.quality ?? row.colorLV ?? row.valueLv, 0);
+      const iconUrl = resolveCatalogIconUrl(kindKey, row, id);
+      const desc = resolveCatalogDesc(kindKey, row);
+      let score = quality + Math.max(0, 8 - spec.priority) * 5;
+      if (qNorm) {
+        if (n === qNorm) score += 1000;
+        else if (n.startsWith(qNorm)) score += 500;
+        else if (n.includes(qNorm)) score += 200;
+        else score += 50;
+      }
+      scored.push({
+        score,
+        item: { id, name, rts, quality, kind: kindKey, badge: spec.badge, icon: spec.icon, iconUrl, desc },
+      });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score || b.item.quality - a.item.quality || a.item.id - b.item.id);
+  return scored.slice(0, limit).map((s) => s.item);
+}
+
+export function getAdminCatalog(kind = "all", query = "", limit = 500) {
+  return searchCatalog(kind, query, limit);
+}
+
+export function getAdminDashboard(conn, runtimeInfo = {}) {
+  const players = listRealPlayers(conn, "");
+  const accountCntRow = conn.execute("SELECT COUNT(*) AS c FROM accounts").fetchone();
+  const events = getAdminEvents(conn);
+  const activeEvents = getActiveTimedActivityOpenInfo(conn);
+  const notices = getAdminNotices(conn);
+  const modules = getAdminModules(conn);
+  const systemConfig = getSystemConfig(conn);
+  const campaigns = getGlobalRewardCampaigns(conn);
+  const giftcodes = getGiftCodes(conn);
+  const servers = getAdminServers(conn);
+  const auditLogs = getAuditLogs(conn, { limit: 80 });
+  const chatModeration = getChatModeration(conn);
+  const guilds = listGuildsAdmin(conn, "");
+  const chargeData = getChargeOrdersAdmin(conn, { limit: 100 });
+
+  return {
+    stats: {
+      totalAccounts: mp.safeInt(accountCntRow?.c ?? accountCntRow?.[0], 0),
+      totalPlayers: players.length,
+      s1Players: players.filter((p) => p.server_id === 1).length,
+      s2Players: players.filter((p) => p.server_id === 2).length,
+      onlineChat: mp.safeInt(runtimeInfo.chatOnline, 0),
+      activeEventsCount: Object.values(activeEvents).reduce((s, arr) => s + arr.length, 0),
+      totalEventsCount: events.length,
+      noticesCount: notices.length,
+      campaignsCount: campaigns.length,
+      giftcodesCount: giftcodes.length,
+      serversCount: servers.length,
+      guildsCount: guilds.length,
+      chargesCount: chargeData.summary.totalOrders,
+      pendingChargesCount: chargeData.summary.pendingCount,
+      totalChargePoint: chargeData.summary.totalChargePoint,
+      mutedCount: Object.keys(chatModeration.muted || {}).length,
+      auditCount: auditLogs.length,
+      dbMode: runtimeInfo.dbMode || "turso-do-ram",
+      version: runtimeInfo.version || "r130",
+      serverTime: nowTs(),
+    },
+    currencies: CURRENCY_CATALOG,
+    systemConfig,
+    events,
+    activeTimedActivityOpenInfo: activeEvents,
+    eventPresets: EVENT_PRESETS,
+    modules,
+    notices,
+    campaigns,
+    giftcodes,
+    players,
+    servers,
+    auditLogs,
+    chatModeration,
+    guilds,
+    chargeOrders: chargeData.orders,
+    chargeSummary: chargeData.summary,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Giftcodes (CDKExchangeLayer -> ActiveGift.ActiveGift)
+// ---------------------------------------------------------------------------
+
+function defaultGiftCodes() {
+  return [
+    {
+      id: "gc-tanthu",
+      code: "TANTHU",
+      name: "Quà Tân Thủ InuYasha",
+      rewards: [
+        { ResourceTypeSub: 1111, ModelId: 0, Num: 500 },
+        { ResourceTypeSub: 1112, ModelId: 0, Num: 200000 },
+        { ResourceTypeSub: 1605, ModelId: 16050001, Num: 5 },
+      ],
+      maxUses: 0,
+      usedCount: 0,
+      usedBy: [],
+      endDate: "2099-12-31 23:59:59",
+      enabled: true,
+    },
+    {
+      id: "gc-inuyasha",
+      code: "INUYASHA",
+      name: "Giftcode Khuyển Dạ Xoa",
+      rewards: [
+        { ResourceTypeSub: 1111, ModelId: 0, Num: 1000 },
+        { ResourceTypeSub: 1112, ModelId: 0, Num: 500000 },
+      ],
+      maxUses: 0,
+      usedCount: 0,
+      usedBy: [],
+      endDate: "2099-12-31 23:59:59",
+      enabled: true,
+    },
+  ];
+}
+
+function normalizeGiftCodeItem(g, idx = 0) {
+  const code = String(g?.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+  return {
+    id: String(g?.id || `gc-${Date.now()}-${idx}`),
+    code,
+    name: String(g?.name || code || "Giftcode").trim(),
+    rewards: normalizeResourceList(g?.rewards || []),
+    maxUses: Math.max(0, mp.safeInt(g?.maxUses, 0)),
+    usedCount: Math.max(0, mp.safeInt(g?.usedCount, 0)),
+    usedBy: Array.isArray(g?.usedBy) ? g.usedBy.map((x) => String(x)) : [],
+    endDate: String(g?.endDate || "2099-12-31 23:59:59").trim(),
+    enabled: g?.enabled !== false,
+  };
+}
+
+export function getGiftCodes(conn) {
+  if (!conn) return defaultGiftCodes();
+  const raw = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_giftcodes", () => defaultGiftCodes());
+  const list = Array.isArray(raw) ? raw : [];
+  return list.map(normalizeGiftCodeItem).filter((g) => g.code);
+}
+
+export function saveGiftCodes(conn, list) {
+  const prevById = new Map(getGiftCodes(conn).map((g) => [g.id, g]));
+  const normalized = (Array.isArray(list) ? list : [])
+    .map((item, idx) => {
+      const n = normalizeGiftCodeItem(item, idx);
+      const old = prevById.get(n.id);
+      if (old && n.usedBy.length === 0 && old.usedBy.length > 0) {
+        n.usedBy = old.usedBy;
+        n.usedCount = Math.max(n.usedCount, old.usedCount);
+      }
+      return n;
+    })
+    .filter((g) => g.code);
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_giftcodes", normalized);
+  return normalized;
+}
+
+function toRewardGroups(list) {
+  const playerAttrs = [];
+  const goods = [];
+  const treasureDebris = [];
+  const rebornGoods = [];
+  const equips = [];
+  const heroes = [];
+  const treasures = [];
+  const pets = [];
+  const gems = [];
+  const warfareSpirits = [];
+  const zhenjues = [];
+  const fashions = [];
+  const chips = [];
+  const demonFashions = [];
+  const godindiaBigs = [];
+  const godindiaSmalls = [];
+  for (const r of list || []) {
+    const rts = mp.safeInt(r.ResourceTypeSub, 1111);
+    const mid = mp.safeInt(r.ModelId ?? r.GoodsModelId, 0);
+    const num = Math.min(9000000000000000, Math.max(1, mp.safeInt(r.Num ?? r.Count, 1)));
+    if (rts < 1200 || rts === 2403 || rts === 2404 || rts === 2602 || rts === 2702) {
+      playerAttrs.push({ ResourceTypeSub: rts, Num: num });
+    } else if (rts === 1201) {
+      heroes.push({ HeroModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts >= 1300 && rts < 1400) {
+      equips.push({ EquipModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts >= 1400 && rts < 1500) {
+      treasures.push({ TreasureModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 1503 || rts === 1504 || (mid >= 15030000 && mid < 15050000)) {
+      treasureDebris.push({ TreasureDebrisModelId: mid, GoodsModelId: mid, ModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 1801) {
+      zhenjues.push({ ModelId: mid, ZhenjueModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 1901) {
+      fashions.push({ ModelId: mid, FashionModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 2000 || (mid >= 20000000 && mid < 20010000)) {
+      gems.push({ ModelId: mid, GemModelId: mid, ResourceTypeSub: 2000, Num: num });
+    } else if (rts === 2401) {
+      pets.push({ ModelId: mid, PetModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 2502 || (mid >= 25020000 && mid < 25030000)) {
+      warfareSpirits.push({ ModelId: mid, WarfarespiritModelId: mid, ResourceTypeSub: 2502, Num: num });
+    } else if (rts === 2701 || (mid >= 27010000 && mid < 27020000)) {
+      rebornGoods.push({ RebornGoodsModelId: mid, ModelId: mid, GoodsModelId: mid, ResourceTypeSub: 2701, Num: num });
+    } else if (rts === 2801) {
+      chips.push({ ModelId: mid, ChipModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 2901) {
+      demonFashions.push({ ModelId: mid, DemonFashionModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 3000) {
+      godindiaBigs.push({ ModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else if (rts === 3001) {
+      godindiaSmalls.push({ ModelId: mid, ResourceTypeSub: rts, Num: num });
+    } else {
+      goods.push({ GoodsModelId: mid, ModelId: mid, ResourceTypeSub: rts, Num: num });
+    }
+  }
+  const group = {};
+  if (playerAttrs.length) group.PlayerAttr = playerAttrs;
+  if (goods.length) group.Goods = goods;
+  if (treasureDebris.length) group.TreasureDebris = treasureDebris;
+  if (rebornGoods.length) group.RebornGoods = rebornGoods;
+  if (equips.length) group.Equip = equips;
+  if (heroes.length) group.Hero = heroes;
+  if (treasures.length) group.Treasure = treasures;
+  if (pets.length) group.Pet = pets;
+  if (gems.length) group.Gem = gems;
+  if (warfareSpirits.length) group.WarfarespiritInfo = warfareSpirits;
+  if (zhenjues.length) group.Zhenjue = zhenjues;
+  if (fashions.length) group.Fashion = fashions;
+  if (chips.length) group.Chip = chips;
+  if (demonFashions.length) group.DemonFashion = demonFashions;
+  if (godindiaBigs.length) group.GodindiaBig = godindiaBigs;
+  if (godindiaSmalls.length) group.GodindiaSmall = godindiaSmalls;
+  return [group];
+}
+
+export function redeemGiftCode(conn, playerId, rawCode, ctx) {
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (!code) return { ok: false, errCode: -8901, error: "Mã Giftcode không được để trống!" };
+  const list = getGiftCodes(conn);
+  const idx = list.findIndex((g) => g.code === code);
+  if (idx < 0) return { ok: false, errCode: -8901, error: "Mã Giftcode không tồn tại!" };
+  const gc = list[idx];
+  if (!gc.enabled) return { ok: false, errCode: -8903, error: "Mã Giftcode đang tạm khóa!" };
+  const endTs = parseDateTimeToSec(gc.endDate);
+  if (endTs > 0 && nowTs() > endTs) return { ok: false, errCode: -8903, error: "Mã Giftcode đã hết hạn!" };
+  if (gc.maxUses > 0 && gc.usedCount >= gc.maxUses) return { ok: false, errCode: -8903, error: "Mã Giftcode đã hết lượt sử dụng!" };
+  const pid = String(playerId);
+  if (gc.usedBy.includes(pid)) return { ok: false, errCode: -8902, error: "Bạn đã sử dụng mã Giftcode này rồi!" };
+  if (!gc.rewards || gc.rewards.length === 0) return { ok: false, errCode: -8903, error: "Giftcode chưa cấu hình phần quà!" };
+
+  const groups = toRewardGroups(gc.rewards);
+  const bagCheck = check_bag_capacity_for_rewards(conn, pid, groups);
+  if (!bagCheck.ok) {
+    return { ok: false, errCode: -1, error: bagCheck.error };
+  }
+  const avatar = grant_reward_list(conn, pid, groups, ctx);
+  const displayGroups = hydrate_reward_groups(groups, avatar);
+  gc.usedCount += 1;
+  gc.usedBy.push(pid);
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_giftcodes", list);
+  return { ok: true, giftcode: gc, groups, displayGroups, avatar };
+}
+
+// ---------------------------------------------------------------------------
+// Time Helper (UTC+7 Vietnam Time)
+// ---------------------------------------------------------------------------
+
+export function formatVietnamTime(tsSec = null) {
+  const sec = tsSec !== null && tsSec !== undefined && Number.isFinite(Number(tsSec))
+    ? Math.trunc(Number(tsSec))
+    : nowTs();
+  const d = new Date((sec + 7 * 3600) * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Server Manager (admin_servers)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_SERVERS = Object.freeze([
+  {
+    id: 1,
+    name: "S1 - Khuyển Dạ Xoa",
+    status: "hot",
+    maintenance: false,
+    maintenanceMsg: "Máy chủ S1 đang bảo trì nâng cấp, vui lòng quay lại sau ít phút!",
+    openTime: "2025-01-01 00:00:00",
+  },
+  {
+    id: 2,
+    name: "S2 - Sát Sinh Hoàn",
+    status: "new",
+    maintenance: false,
+    maintenanceMsg: "Máy chủ S2 đang bảo trì nâng cấp, vui lòng quay lại sau ít phút!",
+    openTime: "2025-01-01 00:00:00",
+  },
+]);
+
+const VALID_SERVER_STATUSES = new Set(["new", "hot", "normal", "maintenance"]);
+
+function cloneDefaultServers() {
+  return DEFAULT_SERVERS.map((s) => ({ ...s }));
+}
+
+function normalizeServerEntry(raw, fallbackId = 1) {
+  const id = Math.max(1, mp.safeInt(raw?.id ?? raw?.ServerID, fallbackId));
+  const rawStatus = String(raw?.status || "").trim().toLowerCase();
+  let status = VALID_SERVER_STATUSES.has(rawStatus) ? rawStatus : "normal";
+  if (!rawStatus && raw?.ServerHeat !== undefined) {
+    const heat = mp.safeInt(raw.ServerHeat, 1);
+    const state = mp.safeInt(raw.ServerState, 1);
+    if (state === 2) status = "maintenance";
+    else if (heat === 3) status = "hot";
+    else if (heat === 2) status = "new";
+    else status = "normal";
+  }
+  const maintenance =
+    raw?.maintenance !== undefined
+      ? Boolean(raw.maintenance) || status === "maintenance"
+      : status === "maintenance";
+  const defaultName = `S${id} - Máy Chủ ${id}`;
+  const name = String(raw?.name ?? raw?.ServerName ?? defaultName).trim().slice(0, 80) || defaultName;
+  const maintenanceMsg =
+    String(
+      raw?.maintenanceMsg ??
+        `Máy chủ S${id} đang bảo trì nâng cấp, vui lòng quay lại sau ít phút!`
+    )
+      .trim()
+      .slice(0, 300) || `Máy chủ S${id} đang bảo trì nâng cấp, vui lòng quay lại sau ít phút!`;
+  const openTime = String(raw?.openTime || formatVietnamTime(nowTs())).trim().slice(0, 32);
+  return {
+    id,
+    name,
+    status,
+    maintenance,
+    maintenanceMsg,
+    openTime,
+  };
+}
+
+function normalizeServerList(rawList, fallbackList = null) {
+  const arr = Array.isArray(rawList)
+    ? rawList
+    : Array.isArray(rawList?.list)
+      ? rawList.list
+      : [];
+  const byId = new Map();
+  arr.forEach((item, idx) => {
+    if (!item || typeof item !== "object") return;
+    const norm = normalizeServerEntry(item, idx + 1);
+    byId.set(norm.id, norm);
+  });
+  if (!byId.has(1)) {
+    const fallbackS1 =
+      (Array.isArray(fallbackList) && fallbackList.find((s) => mp.safeInt(s?.id, 0) === 1)) ||
+      DEFAULT_SERVERS[0];
+    byId.set(1, normalizeServerEntry(fallbackS1, 1));
+  }
+  return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+}
+
+export function getAdminServers(conn) {
+  if (!conn) return cloneDefaultServers();
+  const cKey = _globalFeatureCacheKey("admin_servers");
+  if (_adminReadCache.servers.key === cKey && Array.isArray(_adminReadCache.servers.value)) {
+    return _adminReadCache.servers.value;
+  }
+  const raw = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_servers", () => ({
+    list: cloneDefaultServers(),
+  }));
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.list) ? raw.list : null;
+  const normalized = !list || list.length === 0 ? cloneDefaultServers() : normalizeServerList(list, DEFAULT_SERVERS);
+  _adminReadCache.servers = { key: cKey, value: normalized };
+  return normalized;
+}
+
+export function saveAdminServers(conn, list) {
+  const existing = getAdminServers(conn);
+  const clean = normalizeServerList(list, existing);
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_servers", { list: clean });
+  return clean;
+}
+
+export function formatServersForClient(serverList) {
+  const list = normalizeServerList(serverList, DEFAULT_SERVERS);
+  return list.map((s) => {
+    const isMaint = Boolean(s.maintenance) || s.status === "maintenance";
+    // StartGameScene.lua: ServerState (1: normal, 2: maintenance), ServerHeat (1: normal, 2: new, 3: hot/recommended)
+    const serverState = isMaint ? 2 : 1;
+    const serverHeat = isMaint ? 1 : s.status === "hot" ? 3 : s.status === "new" ? 2 : 1;
+    return {
+      ServerID: s.id,
+      ServerName: s.name,
+      ShortName: `S${s.id}`,
+      ServerState: serverState,
+      ServerHeat: serverHeat,
+      Status: s.status,
+      Maintenance: isMaint,
+      MaintenanceMsg: s.maintenanceMsg,
+      OpenTime: s.openTime,
+    };
+  });
+}
+
+export function getServerListForClient(conn) {
+  return formatServersForClient(getAdminServers(conn));
+}
+
+export function getServerMaintenanceInfo(conn, serverId) {
+  const sid = mp.safeInt(serverId, 0);
+  if (sid <= 0) return { maintenance: false, message: "", server: null };
+  const servers = getAdminServers(conn);
+  const srv = servers.find((s) => s.id === sid) || null;
+  if (!srv) return { maintenance: false, message: "", server: null };
+  const isMaint = Boolean(srv.maintenance) || srv.status === "maintenance";
+  return {
+    maintenance: isMaint,
+    message: isMaint
+      ? srv.maintenanceMsg || `Máy chủ S${sid} đang bảo trì nâng cấp, vui lòng quay lại sau!`
+      : "",
+    server: srv,
+  };
+}
+
+export function isServerInMaintenance(conn, serverId) {
+  return getServerMaintenanceInfo(conn, serverId).maintenance;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Audit Log (admin_audit_log, max 200 entries)
+// ---------------------------------------------------------------------------
+
+const AUDIT_CATEGORIES = new Set([
+  "events",
+  "rewards",
+  "giftcodes",
+  "modules",
+  "players",
+  "servers",
+  "chat",
+  "guilds",
+  "charges",
+  "system",
+  "backup",
+]);
+const MAX_AUDIT_LOGS = 200;
+
+export function appendAuditLog(conn, payload = {}) {
+  const now = nowTs();
+  const rawCat = String(payload?.category || "system").trim().toLowerCase();
+  const category = AUDIT_CATEGORIES.has(rawCat) ? rawCat : "system";
+  let detail = payload?.detail ?? null;
+  if (typeof detail === "string") {
+    detail = detail.slice(0, 1000);
+  } else if (detail !== null && typeof detail === "object") {
+    try {
+      const serialized = JSON.stringify(detail);
+      detail = serialized.length > 1500 ? serialized.slice(0, 1500) : detail;
+    } catch {
+      detail = String(detail).slice(0, 500);
+    }
+  }
+  const entry = {
+    id: nextNumericEntityId("88"),
+    ts: now,
+    timeStr: formatVietnamTime(now),
+    action: String(payload?.action || "admin.action").trim().slice(0, 80) || "admin.action",
+    category,
+    summary: String(payload?.summary || "").trim().slice(0, 300),
+    detail,
+  };
+  if (!conn) return entry;
+  const st = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_audit_log", () => ({ list: [] }));
+  const list = Array.isArray(st?.list) ? [...st.list] : Array.isArray(st) ? [...st] : [];
+  list.unshift(entry);
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_audit_log", {
+    list: list.slice(0, MAX_AUDIT_LOGS),
+  });
+  return entry;
+}
+
+export function getAuditLogs(conn, opts = {}) {
+  if (!conn) return [];
+  const st = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_audit_log", () => ({ list: [] }));
+  let list = Array.isArray(st?.list) ? st.list : Array.isArray(st) ? st : [];
+  const cat = String(opts?.category || "").trim().toLowerCase();
+  if (cat && cat !== "all") {
+    list = list.filter((e) => String(e?.category || "").toLowerCase() === cat);
+  }
+  const q = String(opts?.q || opts?.search || "").trim().toLowerCase();
+  if (q) {
+    list = list.filter((e) => {
+      const detailStr =
+        typeof e?.detail === "string"
+          ? e.detail
+          : e?.detail
+            ? JSON.stringify(e.detail)
+            : "";
+      return (
+        String(e?.action || "").toLowerCase().includes(q) ||
+        String(e?.summary || "").toLowerCase().includes(q) ||
+        String(e?.category || "").toLowerCase().includes(q) ||
+        String(e?.timeStr || "").toLowerCase().includes(q) ||
+        detailStr.toLowerCase().includes(q)
+      );
+    });
+  }
+  const limit = Math.max(1, Math.min(MAX_AUDIT_LOGS, mp.safeInt(opts?.limit, 100)));
+  return list.slice(0, limit);
+}
+
+export function clearAuditLogs(conn) {
+  if (conn) {
+    mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_audit_log", { list: [] });
+  }
+  return { ok: true, cleared: true };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Chat Moderation (admin_chat_moderation)
+// ---------------------------------------------------------------------------
+
+function normalizeBannedWords(input) {
+  let rawList = [];
+  if (Array.isArray(input)) {
+    rawList = input;
+  } else if (typeof input === "string") {
+    rawList = input.split(/[\r\n,;]+/);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const w of rawList) {
+    const clean = String(w || "").trim().slice(0, 60);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function normalizeMutedMap(rawMuted, now) {
+  const out = {};
+  let pruned = false;
+  if (!rawMuted || typeof rawMuted !== "object" || Array.isArray(rawMuted)) {
+    return { muted: out, pruned: false };
+  }
+  for (const [k, v] of Object.entries(rawMuted)) {
+    if (!v || typeof v !== "object") {
+      pruned = true;
+      continue;
+    }
+    const pid = String(v.playerId || k || "").trim();
+    if (!pid) {
+      pruned = true;
+      continue;
+    }
+    const untilTs = Math.max(0, mp.safeInt(v.untilTs, 0));
+    if (untilTs > 0 && untilTs <= now) {
+      pruned = true;
+      continue;
+    }
+    out[pid] = {
+      playerId: pid,
+      playerName: String(v.playerName || pid).trim().slice(0, 80),
+      untilTs,
+      reason: String(v.reason || "").trim().slice(0, 200),
+      mutedAt: mp.safeInt(v.mutedAt, now),
+    };
+  }
+  return { muted: out, pruned };
+}
+
+export function getChatModeration(conn) {
+  const now = nowTs();
+  if (!conn) return { muted: {}, bannedWords: [], filterMode: "mask" };
+  const raw = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_chat_moderation", () => ({
+    muted: {},
+    bannedWords: [],
+    filterMode: "mask",
+  }));
+  const { muted, pruned } = normalizeMutedMap(raw?.muted, now);
+  const bannedWords = normalizeBannedWords(raw?.bannedWords);
+  const filterMode = String(raw?.filterMode || "mask").toLowerCase() === "block" ? "block" : "mask";
+  const state = { muted, bannedWords, filterMode };
+  if (pruned) {
+    mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_chat_moderation", state);
+  }
+  return state;
+}
+
+export function saveChatModeration(conn, patch = {}) {
+  const now = nowTs();
+  const cur = getChatModeration(conn);
+  const nextMuted =
+    patch?.muted !== undefined ? normalizeMutedMap(patch.muted, now).muted : cur.muted;
+  const nextWords =
+    patch?.bannedWords !== undefined ? normalizeBannedWords(patch.bannedWords) : cur.bannedWords;
+  const nextMode =
+    patch?.filterMode !== undefined
+      ? String(patch.filterMode).toLowerCase() === "block"
+        ? "block"
+        : "mask"
+      : cur.filterMode;
+  const next = {
+    muted: nextMuted,
+    bannedWords: nextWords,
+    filterMode: nextMode,
+  };
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_chat_moderation", next);
+  return next;
+}
+
+export function mutePlayerChat(conn, payload = {}) {
+  const pid = String(payload?.playerId ?? payload?.player_id ?? "").trim();
+  if (!pid) throw new Error("Thiếu playerId để cấm chat!");
+  const now = nowTs();
+  const mins = Math.max(0, Number(payload?.minutes) || 0);
+  const untilTs = mins > 0 ? Math.floor(now + mins * 60) : 0;
+  const pRow = mp.getPlayerRow(conn, pid);
+  const playerName = String(pRow?.player_name || payload?.playerName || pid).trim().slice(0, 80);
+  const reason = String(payload?.reason || "Vi phạm quy định chat").trim().slice(0, 200);
+  const state = getChatModeration(conn);
+  const entry = {
+    playerId: pid,
+    playerName,
+    untilTs,
+    reason,
+    mutedAt: now,
+  };
+  state.muted[pid] = entry;
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_chat_moderation", state);
+  return { ok: true, entry, moderation: state };
+}
+
+export function unmutePlayerChat(conn, playerIdOrObj) {
+  const pid = String(
+    typeof playerIdOrObj === "object" && playerIdOrObj !== null
+      ? playerIdOrObj.playerId ?? playerIdOrObj.player_id ?? ""
+      : playerIdOrObj || ""
+  ).trim();
+  if (!pid) throw new Error("Thiếu playerId để gỡ cấm chat!");
+  const state = getChatModeration(conn);
+  const removed = Boolean(state.muted[pid]);
+  delete state.muted[pid];
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_chat_moderation", state);
+  return { ok: true, playerId: pid, removed, moderation: state };
+}
+
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function checkChatAllowed(conn, playerId, message) {
+  const pid = String(playerId || "").trim();
+  const rawMsg = String(message ?? "");
+  const now = nowTs();
+  const state = getChatModeration(conn);
+
+  if (pid && state.muted[pid]) {
+    const entry = state.muted[pid];
+    if (entry.untilTs === 0 || entry.untilTs > now) {
+      let remainText = "vĩnh viễn";
+      if (entry.untilTs > 0) {
+        const remainSec = Math.max(1, entry.untilTs - now);
+        if (remainSec >= 3600) {
+          remainText = `còn ${Math.ceil(remainSec / 3600)} giờ`;
+        } else if (remainSec >= 60) {
+          remainText = `còn ${Math.ceil(remainSec / 60)} phút`;
+        } else {
+          remainText = `còn ${remainSec} giây`;
+        }
+      }
+      return {
+        allowed: false,
+        code: "muted",
+        reason: `Bạn đang bị cấm chat (${remainText})${entry.reason ? ` — Lý do: ${entry.reason}` : ""}`,
+        filteredMessage: "",
+      };
+    }
+  }
+
+  let filteredMessage = rawMsg;
+  let matchedBanned = false;
+  for (const word of state.bannedWords || []) {
+    if (!word) continue;
+    const re = new RegExp(escapeRegex(word), "gi");
+    if (re.test(filteredMessage)) {
+      matchedBanned = true;
+      if (state.filterMode === "block") {
+        return {
+          allowed: false,
+          code: "banned_word",
+          reason: "Tin nhắn chứa từ ngữ bị cấm!",
+          filteredMessage: "",
+        };
+      }
+      filteredMessage = filteredMessage.replace(re, "***");
+    }
+  }
+
+  return {
+    allowed: true,
+    filtered: matchedBanned,
+    filteredMessage,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4. Guild Management & Top Ranking Rewards
+// ---------------------------------------------------------------------------
+
+function collectAllGuildServerIds(conn) {
+  const ids = new Set(getAdminServers(conn).map((s) => s.id));
+  if (conn) {
+    try {
+      const rows = conn
+        .execute("SELECT player_id FROM player_feature_state WHERE feature = 'shared_guilds'")
+        .fetchall();
+      for (const r of rows) {
+        const m = /^__server_(\d+)__$/.exec(String(r.player_id || ""));
+        if (m) ids.add(mp.safeInt(m[1], 1));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(ids).sort((a, b) => a - b);
+}
+
+export function listGuildsAdmin(conn, q = "") {
+  const query = String(q || "").trim().toLowerCase();
+  const servers = getAdminServers(conn);
+  const serverNameMap = new Map(servers.map((s) => [s.id, s.name]));
+  const serverIds = collectAllGuildServerIds(conn);
+  const out = [];
+
+  for (const sid of serverIds) {
+    const reg = mp.loadGuildRegistry(conn, sid);
+    const guildsMap = reg?.guilds && typeof reg.guilds === "object" ? reg.guilds : {};
+    for (const [gidKey, g] of Object.entries(guildsMap)) {
+      if (!g || typeof g !== "object") continue;
+      const guildId = String(g.Id || g.GuildId || gidKey);
+      const name = String(g.Name || "").trim();
+      const leaderId = String(g.LeaderId || "");
+      const leaderName = String(g.LeaderName || "");
+      const members = Array.isArray(g.Members)
+        ? g.Members.map((m) => ({
+            playerId: String(m.PlayerId || ""),
+            name: String(m.Name || ""),
+            lv: mp.safeInt(m.Lv, 1),
+            fap: mp.safeInt(m.FAP, 0),
+            post: mp.safeInt(m.Post, 4),
+          }))
+        : [];
+      const memberCount = members.length > 0 ? members.length : mp.safeInt(g.MemberCount, 0);
+      const sTag = `s${sid}`;
+      if (
+        query &&
+        !name.toLowerCase().includes(query) &&
+        !guildId.toLowerCase().includes(query) &&
+        !leaderName.toLowerCase().includes(query) &&
+        !sTag.includes(query)
+      ) {
+        continue;
+      }
+      out.push({
+        guildId,
+        serverId: sid,
+        serverName: serverNameMap.get(sid) || `S${sid}`,
+        name,
+        lv: mp.safeInt(g.Lv, 1),
+        exp: mp.safeInt(g.Exp, 0),
+        fund: mp.safeInt(g.Fund ?? g.GuildFundTotal, 0),
+        leaderId,
+        leaderName,
+        memberCount,
+        maxMemberCount: mp.safeInt(g.MaxMemberCount, 30),
+        declaration: String(g.Declaration || ""),
+        notice: String(g.Notice || ""),
+        members,
+      });
+    }
+  }
+
+  out.sort((a, b) => a.serverId - b.serverId || b.lv - a.lv || b.memberCount - a.memberCount);
+  return out;
+}
+
+function findGuildAcrossServers(conn, guildId, preferredServerId = 0) {
+  const gid = String(guildId || "").trim();
+  if (!gid) return null;
+  const serverIds = collectAllGuildServerIds(conn);
+  if (preferredServerId > 0 && !serverIds.includes(preferredServerId)) {
+    serverIds.unshift(preferredServerId);
+  } else if (preferredServerId > 0) {
+    const idx = serverIds.indexOf(preferredServerId);
+    if (idx > 0) {
+      serverIds.splice(idx, 1);
+      serverIds.unshift(preferredServerId);
+    }
+  }
+  for (const sid of serverIds) {
+    const reg = mp.loadGuildRegistry(conn, sid);
+    if (reg?.guilds && reg.guilds[gid]) {
+      return { serverId: sid, reg, guildKey: gid, guild: reg.guilds[gid] };
+    }
+    for (const [k, g] of Object.entries(reg?.guilds || {})) {
+      if (g && (String(g.Id || "") === gid || String(g.GuildId || "") === gid)) {
+        return { serverId: sid, reg, guildKey: k, guild: g };
+      }
+    }
+  }
+  return null;
+}
+
+export function renameGuildAdmin(conn, payload = {}) {
+  const guildId = String(payload?.guildId || "").trim();
+  const name = String(payload?.name || "").trim().slice(0, 50);
+  const preferredSid = mp.safeInt(payload?.serverId, 0);
+  if (!guildId) throw new Error("Thiếu guildId!");
+  if (!name) throw new Error("Tên Công Hội mới không được để trống!");
+
+  const found = findGuildAcrossServers(conn, guildId, preferredSid);
+  if (!found) throw new Error(`Không tìm thấy Công Hội: ${guildId}`);
+
+  const oldName = String(found.guild.Name || "");
+  found.guild.Name = name;
+  mp.saveGuildRegistry(conn, found.serverId, found.reg);
+
+  // Keep member cached guild_state in sync if present
+  const affectedPids = new Set();
+  for (const m of Array.isArray(found.guild.Members) ? found.guild.Members : []) {
+    if (m?.PlayerId) affectedPids.add(String(m.PlayerId));
+  }
+  for (const [pid, mgid] of Object.entries(found.reg.memberToGuild || {})) {
+    if (String(mgid) === found.guildKey) affectedPids.add(String(pid));
+  }
+  for (const pid of affectedPids) {
+    try {
+      const row = conn
+        .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'guild_state'", [pid])
+        .fetchone();
+      if (row && row.data_json) {
+        const st = JSON.parse(row.data_json);
+        if (st?.guild && String(st.guild.Id || st.guild.GuildId || "") === found.guildKey) {
+          st.guild.Name = name;
+          mp.saveSharedState(conn, pid, "guild_state", st);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return { ok: true, guildId: found.guildKey, serverId: found.serverId, oldName, name };
+}
+
+export function disbandGuildAdmin(conn, guildIdOrObj) {
+  const guildId = String(
+    typeof guildIdOrObj === "object" && guildIdOrObj !== null
+      ? guildIdOrObj.guildId ?? guildIdOrObj.id ?? ""
+      : guildIdOrObj || ""
+  ).trim();
+  const preferredSid =
+    typeof guildIdOrObj === "object" && guildIdOrObj !== null
+      ? mp.safeInt(guildIdOrObj.serverId, 0)
+      : 0;
+  if (!guildId) throw new Error("Thiếu guildId!");
+
+  const found = findGuildAcrossServers(conn, guildId, preferredSid);
+  if (!found) throw new Error(`Không tìm thấy Công Hội: ${guildId}`);
+
+  const guildName = String(found.guild.Name || "");
+  const affectedPids = new Set();
+  for (const m of Array.isArray(found.guild.Members) ? found.guild.Members : []) {
+    if (m?.PlayerId) affectedPids.add(String(m.PlayerId));
+  }
+  for (const [pid, mgid] of Object.entries(found.reg.memberToGuild || {})) {
+    if (String(mgid) === found.guildKey) {
+      affectedPids.add(String(pid));
+      delete found.reg.memberToGuild[pid];
+    }
+  }
+  delete found.reg.guilds[found.guildKey];
+  mp.saveGuildRegistry(conn, found.serverId, found.reg);
+
+  for (const pid of affectedPids) {
+    try {
+      const row = conn
+        .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'guild_state'", [pid])
+        .fetchone();
+      if (row && row.data_json) {
+        const st = JSON.parse(row.data_json);
+        if (st && typeof st === "object") {
+          st.joined = false;
+          if (st.guild && String(st.guild.Id || st.guild.GuildId || "") === found.guildKey) {
+            st.guild = null;
+          }
+          mp.saveSharedState(conn, pid, "guild_state", st);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    ok: true,
+    guildId: found.guildKey,
+    serverId: found.serverId,
+    name: guildName,
+    removedMembers: affectedPids.size,
+  };
+}
+
+const VALID_RANK_KINDS = new Set([
+  "fap",
+  "recruit",
+  "fairpvp",
+  "uncharted",
+  "goddomain",
+  "guildwarfare",
+  "charge",
+]);
+
+function normalizeRankKind(rawKind) {
+  const k = String(rawKind || "fap").trim().toLowerCase();
+  return VALID_RANK_KINDS.has(k) ? k : "fap";
+}
+
+export function getTopRankingsAdmin(conn, opts = {}) {
+  const kind = normalizeRankKind(opts?.kind);
+  const enumId = Math.max(81, Math.min(86, mp.safeInt(opts?.enumId, 81)));
+  const serverId = Math.max(0, mp.safeInt(opts?.serverId, 0));
+  const limit = Math.max(1, Math.min(200, mp.safeInt(opts?.limit, 50)));
+
+  const servers = getAdminServers(conn);
+  const serverNameMap = new Map(servers.map((s) => [s.id, s.name]));
+
+  const playerRows = conn
+    .execute(
+      serverId > 0
+        ? "SELECT player_id, player_name, server_id, lv, vip, fap FROM players WHERE server_id = ?"
+        : "SELECT player_id, player_name, server_id, lv, vip, fap FROM players",
+      serverId > 0 ? [serverId] : []
+    )
+    .fetchall();
+
+  const realPlayers = [];
+  const playerMap = new Map();
+  for (const r of playerRows) {
+    const pid = String(r.player_id || "");
+    if (mp.isBotPlayerId(pid)) continue;
+    const pname = String(r.player_name || "").trim();
+    if (!pname) continue;
+    const item = {
+      playerId: pid,
+      playerName: pname,
+      serverId: mp.safeInt(r.server_id, 1),
+      serverName: serverNameMap.get(mp.safeInt(r.server_id, 1)) || `S${mp.safeInt(r.server_id, 1)}`,
+      lv: mp.safeInt(r.lv, 1),
+      vip: mp.safeInt(r.vip, 0),
+      fap: mp.safeInt(r.fap, 0),
+    };
+    realPlayers.push(item);
+    playerMap.set(pid, item);
+  }
+
+  let ranked = [];
+  if (kind === "recruit") {
+    const featureName = enumId === 81 ? "timed_recruit" : `timed_recruit_${enumId}`;
+    const stateRows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = ?", [featureName])
+      .fetchall();
+    for (const sr of stateRows) {
+      const pid = String(sr.player_id || "");
+      const p = playerMap.get(pid);
+      if (!p) continue;
+      let credit = 0;
+      try {
+        const parsed = JSON.parse(sr.data_json || "{}");
+        credit = mp.safeInt(parsed?.Credit ?? parsed?.credit, 0);
+      } catch {
+        credit = 0;
+      }
+      if (credit <= 0) continue;
+      ranked.push({ ...p, score: credit });
+    }
+    ranked.sort((a, b) => b.score - a.score || b.fap - a.fap || b.lv - a.lv || a.playerId.localeCompare(b.playerId));
+  } else if (kind === "fairpvp") {
+    const stateRows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = 'v600_fairpvp'")
+      .fetchall();
+    for (const sr of stateRows) {
+      const pid = String(sr.player_id || "");
+      const p = playerMap.get(pid);
+      if (!p) continue;
+      try {
+        const parsed = JSON.parse(sr.data_json || "{}");
+        const point = mp.safeInt(parsed?.Point ?? parsed?.Score, 0);
+        const winNum = mp.safeInt(parsed?.WinNum, 0);
+        if (point <= 0 && winNum <= 0) continue;
+        ranked.push({ ...p, score: point, extraLabel: `${winNum} thắng` });
+      } catch {
+        // ignore
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score || b.fap - a.fap || a.playerId.localeCompare(b.playerId));
+  } else if (kind === "uncharted") {
+    const stateRows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = 'v600_uncharted'")
+      .fetchall();
+    for (const sr of stateRows) {
+      const pid = String(sr.player_id || "");
+      const p = playerMap.get(pid);
+      if (!p) continue;
+      try {
+        const parsed = JSON.parse(sr.data_json || "{}");
+        const prestige = mp.safeInt(parsed?.Info?.Prestige ?? parsed?.Prestige ?? parsed?.Score, 0);
+        const winNum = mp.safeInt(parsed?.Info?.WinNum ?? parsed?.WinNum, 0);
+        if (prestige <= 0 && winNum <= 0) continue;
+        ranked.push({ ...p, score: prestige, extraLabel: `${winNum} trận thắng` });
+      } catch {
+        // ignore
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score || b.fap - a.fap || a.playerId.localeCompare(b.playerId));
+  } else if (kind === "goddomain") {
+    const stateRows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = 'v600_goddomain'")
+      .fetchall();
+    for (const sr of stateRows) {
+      const pid = String(sr.player_id || "");
+      const p = playerMap.get(pid);
+      if (!p) continue;
+      try {
+        const parsed = JSON.parse(sr.data_json || "{}");
+        const score = mp.safeInt(parsed?.Score, 0);
+        const glory = mp.safeInt(parsed?.Glory, 0);
+        const wins = mp.safeInt(parsed?.WinNum, 0);
+        const total = score > 0 ? score : glory;
+        if (total <= 0 && wins <= 0) continue;
+        ranked.push({ ...p, score: total, extraLabel: `Vinh dự ${glory} / ${wins} thắng` });
+      } catch {
+        // ignore
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score || b.fap - a.fap || a.playerId.localeCompare(b.playerId));
+  } else if (kind === "guildwarfare") {
+    const serverIds = serverId > 0 ? [serverId] : collectAllGuildServerIds(conn);
+    const seenLeader = new Set();
+    for (const sid of serverIds) {
+      const reg = mp.loadGuildRegistry(conn, sid);
+      const wf = mp.loadSharedState(conn, mp.serverScope(sid), "shared_guild_warfare", () => ({ guilds: {} }));
+      const wfGuilds = wf?.guilds && typeof wf.guilds === "object" ? wf.guilds : {};
+      for (const [gidKey, g] of Object.entries(reg?.guilds || {})) {
+        if (!g || typeof g !== "object") continue;
+        const gid = String(g.Id || g.GuildId || gidKey);
+        const leaderId = String(g.LeaderId || "");
+        const leaderPlayer = playerMap.get(leaderId);
+        const fallbackMember = !leaderPlayer && Array.isArray(g.Members)
+          ? g.Members.map((m) => playerMap.get(String(m?.PlayerId || ""))).find(Boolean)
+          : null;
+        const p = leaderPlayer || fallbackMember;
+        if (!p || seenLeader.has(`${gid}:${p.playerId}`)) continue;
+        seenLeader.add(`${gid}:${p.playerId}`);
+        const wEntry = wfGuilds[gid] || {};
+        const score = mp.safeInt(wEntry.Score ?? wEntry.TotalScore, mp.safeInt(g.GuildFundTotal ?? g.Fund, 0));
+        const wins = mp.safeInt(wEntry.WinNum ?? wEntry.Wins, 0);
+        ranked.push({
+          ...p,
+          score,
+          guildId: gid,
+          guildName: String(g.Name || gid),
+          extraLabel: `Bang: ${String(g.Name || gid)} (Lv.${mp.safeInt(g.Lv, 1)}, ${wins} thắng)`,
+        });
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score || b.fap - a.fap || a.playerId.localeCompare(b.playerId));
+  } else if (kind === "charge") {
+    const stateRows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = 'player_charge_events'")
+      .fetchall();
+    for (const sr of stateRows) {
+      const pid = String(sr.player_id || "");
+      const p = playerMap.get(pid);
+      if (!p) continue;
+      try {
+        const parsed = JSON.parse(sr.data_json || "{}");
+        const pts = mp.safeInt(parsed?.TotalChargePoint, 0);
+        const vipExp = mp.safeInt(parsed?.VipEXP, 0);
+        if (pts <= 0 && vipExp <= 0) continue;
+        ranked.push({ ...p, score: pts > 0 ? pts : Math.floor(vipExp / 10), extraLabel: `VIP${p.vip} (${vipExp} EXP)` });
+      } catch {
+        // ignore
+      }
+    }
+    ranked.sort((a, b) => b.score - a.score || b.vip - a.vip || b.fap - a.fap || a.playerId.localeCompare(b.playerId));
+  } else {
+    ranked = realPlayers.map((p) => ({ ...p, score: p.fap }));
+    ranked.sort((a, b) => b.score - a.score || b.lv - a.lv || a.playerId.localeCompare(b.playerId));
+  }
+
+  return ranked.slice(0, limit).map((item, idx) => ({
+    rank: idx + 1,
+    ...item,
+  }));
+}
+
+const RANK_KIND_LABELS = {
+  fap: "Lực Chiến",
+  recruit: "Chiêu Mộ Thần Tướng",
+  fairpvp: "Vạn Cổ Đại Hội (FairPVP)",
+  uncharted: "Bí Cảnh (Uncharted)",
+  goddomain: "Thần Vực Tranh Bá (GodDomain)",
+  guildwarfare: "Chiến Tranh Bang Hội (GuildWarfare)",
+  charge: "Tổng Nạp & VIP",
+};
+
+export function distributeRankRewardsAdmin(conn, payload = {}) {
+  const kind = normalizeRankKind(payload?.kind);
+  const enumId = Math.max(81, Math.min(86, mp.safeInt(payload?.enumId, 81)));
+  const serverId = Math.max(0, mp.safeInt(payload?.serverId, 0));
+  const rawTitle = String(payload?.title || "").trim();
+  const rawContent = String(payload?.content || "").trim();
+  const rawTiers = Array.isArray(payload?.tiers) ? payload.tiers : [];
+
+  const validTiers = [];
+  for (const t of rawTiers) {
+    if (!t || typeof t !== "object") continue;
+    const rankMin = Math.max(1, mp.safeInt(t.rankMin, 1));
+    const rankMax = Math.max(rankMin, mp.safeInt(t.rankMax, rankMin));
+    const resources = normalizeResourceList(t.resources);
+    if (resources.length === 0) continue;
+    validTiers.push({ rankMin, rankMax, resources });
+  }
+  if (validTiers.length === 0) {
+    throw new Error("Vui lòng cấu hình ít nhất 1 mốc thưởng Top có phần quà!");
+  }
+
+  const maxRank = Math.max(...validTiers.map((t) => t.rankMax));
+  const ranked = getTopRankingsAdmin(conn, {
+    kind,
+    enumId,
+    serverId,
+    limit: Math.max(maxRank, 50),
+  });
+
+  const now = nowTs();
+  const recipients = [];
+  const kindLabel = RANK_KIND_LABELS[kind] || "Lực Chiến";
+  const defaultTitle =
+    kind === "recruit"
+      ? `Thưởng Top KM Tướng (Đợt ${enumId}) - Hạng {rank}`
+      : `Thưởng Top ${kindLabel} - Hạng {rank}`;
+  const defaultContent =
+    kind === "recruit"
+      ? `Chúc mừng {name} đạt Hạng {rank} sự kiện Chiêu Mộ Thần Tướng (${enumId}) với {score} điểm!`
+      : `Chúc mừng {name} đạt Hạng {rank} Bảng Xếp Hạng ${kindLabel} với {score} điểm!`;
+
+  for (const p of ranked) {
+    const tier = validTiers.find((t) => p.rank >= t.rankMin && p.rank <= t.rankMax);
+    if (!tier) continue;
+    const replaceVars = (tpl) =>
+      tpl
+        .replace(/\{rank\}/gi, String(p.rank))
+        .replace(/\{name\}/gi, p.playerName)
+        .replace(/\{score\}/gi, String(p.score));
+    const entry = {
+      Id: nextNumericEntityId("88"),
+      Title: replaceVars(rawTitle || defaultTitle).slice(0, 100),
+      Content: replaceVars(rawContent || defaultContent).slice(0, 1000),
+      SendTime: now,
+      ResourceList: tier.resources,
+    };
+    const curRows = mp.loadSharedState(conn, p.playerId, "reward_center", () => []);
+    const arr = Array.isArray(curRows) ? curRows : [];
+    arr.unshift(entry);
+    mp.saveSharedState(conn, p.playerId, "reward_center", arr);
+    recipients.push({
+      playerId: p.playerId,
+      playerName: p.playerName,
+      rank: p.rank,
+      score: p.score,
+    });
+  }
+
+  return {
+    deliveredCount: recipients.length,
+    recipients,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 4b. PlayerCharge Order Audit & Reconciliation (admin_charge_orders)
+// ---------------------------------------------------------------------------
+
+const ADMIN_VIP_EXP_THRESHOLDS = [
+  0, 60, 300, 600, 1000, 2000, 3500, 5000, 7000, 8000, 8500,
+  9000, 30000, 90000, 150000, 300000, 600000, 900000, 1200000, 1500000, 3000000,
+];
+
+function calcVipFromExpAdmin(vipExp) {
+  let lv = 0;
+  for (let i = 1; i < ADMIN_VIP_EXP_THRESHOLDS.length; i += 1) {
+    if (vipExp >= ADMIN_VIP_EXP_THRESHOLDS[i]) lv = i;
+  }
+  return lv;
+}
+
+function normalizeChargeOrderRow(o) {
+  const createdAt = mp.safeInt(o?.CreatedAt ?? o?.ConfirmedAt, 0);
+  const confirmedAt = mp.safeInt(o?.ConfirmedAt, 0);
+  const status = mp.safeInt(o?.Status, confirmedAt > 0 ? 1 : 0);
+  return {
+    OrderId: String(o?.OrderId || ""),
+    PlayerId: String(o?.PlayerId || ""),
+    PlayerName: String(o?.PlayerName || ""),
+    ServerId: mp.safeInt(o?.ServerId, 1),
+    ProductId: String(o?.ProductId || ""),
+    IsMonthCard: Boolean(o?.IsMonthCard),
+    CardId: mp.safeInt(o?.CardId, 0),
+    ChargePoint: mp.safeInt(o?.ChargePoint, 0),
+    BaseDiamond: mp.safeInt(o?.BaseDiamond, 0),
+    BonusDiamond: mp.safeInt(o?.BonusDiamond, 0),
+    TotalDiamond: mp.safeInt(o?.TotalDiamond, mp.safeInt(o?.BaseDiamond, 0) + mp.safeInt(o?.BonusDiamond, 0)),
+    IsFirstDouble: Boolean(o?.IsFirstDouble),
+    VipBefore: mp.safeInt(o?.VipBefore, 0),
+    VipAfter: mp.safeInt(o?.VipAfter, 0),
+    VipEXP: mp.safeInt(o?.VipEXP, 0),
+    Status: status, // 0 = pending, 1 = confirmed, -1 = rejected
+    Reconciled: Boolean(o?.Reconciled),
+    ReconciledAt: mp.safeInt(o?.ReconciledAt, 0),
+    ReconcileNote: String(o?.ReconcileNote || ""),
+    CreatedAt: createdAt,
+    CreatedAtStr: createdAt > 0 ? formatVietnamTime(createdAt) : "",
+    ConfirmedAt: confirmedAt,
+    ConfirmedAtStr: confirmedAt > 0 ? formatVietnamTime(confirmedAt) : "",
+    ManualGrant: Boolean(o?.ManualGrant),
+  };
+}
+
+export function getChargeOrdersAdmin(conn, opts = {}) {
+  const empty = {
+    orders: [],
+    summary: {
+      totalOrders: 0,
+      pendingCount: 0,
+      confirmedCount: 0,
+      verifiedCount: 0,
+      rejectedCount: 0,
+      totalChargePoint: 0,
+      totalDiamondGranted: 0,
+    },
+  };
+  if (!conn) return empty;
+
+  const ledger = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_charge_orders", () => ({ orders: [] }));
+  const byId = new Map();
+  for (const raw of Array.isArray(ledger?.orders) ? ledger.orders : []) {
+    if (!raw || !raw.OrderId) continue;
+    byId.set(String(raw.OrderId), normalizeChargeOrderRow(raw));
+  }
+
+  // Merge any player_charge_events orders missing from global ledger
+  try {
+    const rows = conn
+      .execute("SELECT player_id, data_json FROM player_feature_state WHERE feature = 'player_charge_events'")
+      .fetchall();
+    for (const r of rows) {
+      const pid = String(r.player_id || "");
+      if (!pid || mp.isBotPlayerId(pid)) continue;
+      let st = null;
+      try {
+        st = JSON.parse(r.data_json || "{}");
+      } catch {
+        continue;
+      }
+      for (const h of Array.isArray(st?.OrderHistory) ? st.OrderHistory : []) {
+        if (h?.OrderId && !byId.has(String(h.OrderId))) {
+          byId.set(String(h.OrderId), normalizeChargeOrderRow({ ...h, PlayerId: h.PlayerId || pid }));
+        }
+      }
+      if (st?.PendingOrders && typeof st.PendingOrders === "object") {
+        for (const pOrder of Object.values(st.PendingOrders)) {
+          if (pOrder?.OrderId && !byId.has(String(pOrder.OrderId))) {
+            byId.set(String(pOrder.OrderId), normalizeChargeOrderRow({ ...pOrder, PlayerId: pOrder.PlayerId || pid, Status: 0 }));
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const allOrders = Array.from(byId.values()).sort(
+    (a, b) => (b.ConfirmedAt || b.CreatedAt) - (a.ConfirmedAt || a.CreatedAt)
+  );
+
+  const summary = {
+    totalOrders: allOrders.length,
+    pendingCount: 0,
+    confirmedCount: 0,
+    verifiedCount: 0,
+    rejectedCount: 0,
+    totalChargePoint: 0,
+    totalDiamondGranted: 0,
+  };
+  for (const o of allOrders) {
+    if (o.Status === 1) {
+      summary.confirmedCount += 1;
+      summary.totalChargePoint += o.ChargePoint;
+      summary.totalDiamondGranted += o.TotalDiamond;
+      if (o.Reconciled) summary.verifiedCount += 1;
+    } else if (o.Status === 0) {
+      summary.pendingCount += 1;
+    } else if (o.Status < 0) {
+      summary.rejectedCount += 1;
+    }
+  }
+
+  const q = String(opts?.q || opts?.search || "").trim().toLowerCase();
+  const statusFilter = String(opts?.status || "all").trim().toLowerCase();
+  const limit = Math.max(1, Math.min(300, mp.safeInt(opts?.limit, 100)));
+
+  let filtered = allOrders;
+  if (statusFilter === "pending") {
+    filtered = filtered.filter((o) => o.Status === 0);
+  } else if (statusFilter === "confirmed") {
+    filtered = filtered.filter((o) => o.Status === 1);
+  } else if (statusFilter === "verified") {
+    filtered = filtered.filter((o) => o.Status === 1 && o.Reconciled);
+  } else if (statusFilter === "unverified") {
+    filtered = filtered.filter((o) => o.Status === 1 && !o.Reconciled);
+  } else if (statusFilter === "rejected") {
+    filtered = filtered.filter((o) => o.Status < 0);
+  }
+  if (q) {
+    filtered = filtered.filter(
+      (o) =>
+        o.OrderId.toLowerCase().includes(q) ||
+        o.PlayerId.toLowerCase().includes(q) ||
+        o.PlayerName.toLowerCase().includes(q) ||
+        o.ProductId.toLowerCase().includes(q) ||
+        o.ReconcileNote.toLowerCase().includes(q)
+    );
+  }
+
+  return { orders: filtered.slice(0, limit), summary };
+}
+
+function upsertGlobalChargeLedger(conn, orderEntry) {
+  const ledger = mp.loadSharedState(conn, mp.GLOBAL_SCOPE, "admin_charge_orders", () => ({ orders: [] }));
+  const arr = Array.isArray(ledger?.orders) ? [...ledger.orders] : [];
+  const idx = arr.findIndex((o) => String(o?.OrderId || "") === String(orderEntry.OrderId));
+  if (idx >= 0) {
+    arr[idx] = { ...arr[idx], ...orderEntry };
+  } else {
+    arr.unshift(orderEntry);
+  }
+  mp.saveSharedState(conn, mp.GLOBAL_SCOPE, "admin_charge_orders", { orders: arr.slice(0, 500) });
+}
+
+export function reconcileChargeOrderAdmin(conn, payload = {}) {
+  const action = String(payload?.action || "mark_verified").trim().toLowerCase();
+  const note = String(payload?.note || "").trim().slice(0, 200);
+  const now = nowTs();
+
+  if (action === "grant_manual") {
+    const pid = String(payload?.playerId ?? payload?.player_id ?? "").trim();
+    if (!pid) throw new Error("Thiếu playerId để nạp bù!");
+    const pRow = mp.getPlayerRow(conn, pid);
+    if (!pRow) throw new Error(`Không tìm thấy người chơi: ${pid}`);
+    const chargePoint = Math.max(1, mp.safeInt(payload?.chargePoint, 0));
+    const baseDiamond = Math.max(1, mp.safeInt(payload?.diamond, chargePoint * 10));
+    const bonusDiamond = Math.max(0, mp.safeInt(payload?.bonusDiamond, 0));
+    const totalDiamond = baseDiamond + bonusDiamond;
+    const vipExpGain = chargePoint * 10;
+
+    const chargeState = mp.loadSharedState(conn, pid, "player_charge_events", () => ({
+      Orders: [],
+      PendingOrders: {},
+      OrderHistory: [],
+      FirstUsedProducts: [],
+      VipEXP: 0,
+      TotalChargePoint: 0,
+    }));
+    if (!Array.isArray(chargeState.Orders)) chargeState.Orders = [];
+    if (!Array.isArray(chargeState.OrderHistory)) chargeState.OrderHistory = [];
+
+    const curDiamond = mp.safeInt(pRow.diamond, 0);
+    const curVip = mp.safeInt(pRow.vip, 0);
+    const nextDiamond = curDiamond + totalDiamond;
+    const nextVipExp = mp.safeInt(chargeState.VipEXP, 0) + vipExpGain;
+    const nextVip = Math.max(curVip, calcVipFromExpAdmin(nextVipExp));
+    conn.execute("UPDATE players SET diamond = ?, vip = ? WHERE player_id = ?", [nextDiamond, nextVip, pid]);
+
+    // Sync FirstCharge & TimedChargeScore
+    const fc = mp.loadSharedState(conn, pid, "player_charge", () => ({ ChargeNum: 0, DrawNums: [] }));
+    fc.ChargeNum = mp.safeInt(fc.ChargeNum, 0) + chargePoint;
+    mp.saveSharedState(conn, pid, "player_charge", fc);
+
+    const sc = mp.loadSharedState(conn, pid, "timed_charge_score", () => ({ Score: 0, Bought: {}, RankRewardClaimed: false }));
+    sc.Score = mp.safeInt(sc.Score, 0) + vipExpGain;
+    mp.saveSharedState(conn, pid, "timed_charge_score", sc);
+
+    const sid = mp.getPlayerServerId(conn, pid);
+    const orderId = `ADM-${now}-${uuid4().slice(0, 6).toUpperCase()}`;
+    const rec = {
+      OrderId: orderId,
+      PlayerId: pid,
+      PlayerName: String(pRow.player_name || pid),
+      ServerId: sid,
+      ProductId: String(payload?.productId || `manual_${chargePoint}`),
+      IsMonthCard: false,
+      CardId: 0,
+      ChargePoint: chargePoint,
+      BaseDiamond: baseDiamond,
+      BonusDiamond: bonusDiamond,
+      TotalDiamond: totalDiamond,
+      IsFirstDouble: false,
+      VipBefore: curVip,
+      VipAfter: nextVip,
+      VipEXP: nextVipExp,
+      Status: 1,
+      Reconciled: true,
+      ReconciledAt: now,
+      ReconcileNote: note || "Admin nạp bù thủ công",
+      ManualGrant: true,
+      CreatedAt: now,
+      ConfirmedAt: now,
+    };
+    chargeState.VipEXP = nextVipExp;
+    chargeState.TotalChargePoint = mp.safeInt(chargeState.TotalChargePoint, 0) + chargePoint;
+    chargeState.Orders.push(orderId);
+    chargeState.OrderHistory.unshift(rec);
+    chargeState.OrderHistory = chargeState.OrderHistory.slice(0, 100);
+    mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+    upsertGlobalChargeLedger(conn, rec);
+
+    return {
+      ok: true,
+      action,
+      orderId,
+      playerId: pid,
+      playerName: rec.PlayerName,
+      totalDiamond,
+      vipBefore: curVip,
+      vipAfter: nextVip,
+      order: normalizeChargeOrderRow(rec),
+    };
+  }
+
+  const orderId = String(payload?.orderId ?? payload?.OrderId ?? "").trim();
+  if (!orderId) throw new Error("Thiếu orderId để đối soát!");
+
+  const { orders } = getChargeOrdersAdmin(conn, { q: orderId, limit: 50 });
+  const target = orders.find((o) => o.OrderId === orderId);
+  if (!target) throw new Error(`Không tìm thấy đơn nạp: ${orderId}`);
+
+  const pid = target.PlayerId;
+  const pRow = mp.getPlayerRow(conn, pid);
+  const chargeState = mp.loadSharedState(conn, pid, "player_charge_events", () => ({
+    Orders: [],
+    PendingOrders: {},
+    OrderHistory: [],
+    FirstUsedProducts: [],
+    VipEXP: 0,
+    TotalChargePoint: 0,
+  }));
+  if (!Array.isArray(chargeState.Orders)) chargeState.Orders = [];
+  if (!Array.isArray(chargeState.OrderHistory)) chargeState.OrderHistory = [];
+  if (!Array.isArray(chargeState.FirstUsedProducts)) chargeState.FirstUsedProducts = [];
+  if (!chargeState.PendingOrders || typeof chargeState.PendingOrders !== "object") chargeState.PendingOrders = {};
+
+  if (action === "reject") {
+    if (target.Status === 1) throw new Error("Đơn nạp đã cộng Kim Cương, không thể hủy!");
+    delete chargeState.PendingOrders[orderId];
+    const updated = {
+      ...target,
+      Status: -1,
+      Reconciled: true,
+      ReconciledAt: now,
+      ReconcileNote: note || "Admin từ chối / hủy đơn treo",
+    };
+    mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+    upsertGlobalChargeLedger(conn, updated);
+    return {
+      ok: true,
+      action,
+      orderId,
+      playerId: pid,
+      playerName: updated.PlayerName,
+      order: normalizeChargeOrderRow(updated),
+    };
+  }
+
+  if (action === "confirm") {
+    if (target.Status === 1) {
+      // Idempotent: already confirmed -> mark verified
+      const verified = {
+        ...target,
+        Reconciled: true,
+        ReconciledAt: now,
+        ReconcileNote: note || target.ReconcileNote || "Đã đối soát (đơn đã xác nhận trước đó)",
+      };
+      const histIdx = chargeState.OrderHistory.findIndex((h) => String(h?.OrderId) === orderId);
+      if (histIdx >= 0) chargeState.OrderHistory[histIdx] = { ...chargeState.OrderHistory[histIdx], ...verified };
+      mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+      upsertGlobalChargeLedger(conn, verified);
+      return {
+        ok: true,
+        action: "mark_verified",
+        alreadyConfirmed: true,
+        orderId,
+        playerId: pid,
+        playerName: verified.PlayerName,
+        order: normalizeChargeOrderRow(verified),
+      };
+    }
+    if (!pRow) throw new Error(`Không tìm thấy người chơi ${pid} để cộng Kim Cương!`);
+
+    const chargePoint = Math.max(1, mp.safeInt(target.ChargePoint, 6));
+    const baseDiamond = Math.max(1, mp.safeInt(target.BaseDiamond, chargePoint * 10));
+    const firstKey = String(target.ProductId || chargePoint);
+    const isFirstDouble = !target.IsMonthCard && !chargeState.FirstUsedProducts.includes(firstKey);
+    const bonusDiamond = target.BonusDiamond > 0 ? target.BonusDiamond : (isFirstDouble ? baseDiamond : 0);
+    const totalDiamond = baseDiamond + bonusDiamond;
+    const vipExpGain = chargePoint * 10;
+
+    const curDiamond = mp.safeInt(pRow.diamond, 0);
+    const curVip = mp.safeInt(pRow.vip, 0);
+    const nextDiamond = curDiamond + totalDiamond;
+    const nextVipExp = mp.safeInt(chargeState.VipEXP, 0) + vipExpGain;
+    const nextVip = Math.max(curVip, calcVipFromExpAdmin(nextVipExp));
+    conn.execute("UPDATE players SET diamond = ?, vip = ? WHERE player_id = ?", [nextDiamond, nextVip, pid]);
+
+    if (isFirstDouble && !chargeState.FirstUsedProducts.includes(firstKey)) {
+      chargeState.FirstUsedProducts.push(firstKey);
+    }
+    const fc = mp.loadSharedState(conn, pid, "player_charge", () => ({ ChargeNum: 0, DrawNums: [] }));
+    fc.ChargeNum = mp.safeInt(fc.ChargeNum, 0) + chargePoint;
+    mp.saveSharedState(conn, pid, "player_charge", fc);
+
+    const sc = mp.loadSharedState(conn, pid, "timed_charge_score", () => ({ Score: 0, Bought: {}, RankRewardClaimed: false }));
+    sc.Score = mp.safeInt(sc.Score, 0) + vipExpGain;
+    mp.saveSharedState(conn, pid, "timed_charge_score", sc);
+
+    delete chargeState.PendingOrders[orderId];
+    chargeState.VipEXP = nextVipExp;
+    chargeState.TotalChargePoint = mp.safeInt(chargeState.TotalChargePoint, 0) + chargePoint;
+    if (!chargeState.Orders.includes(orderId)) chargeState.Orders.push(orderId);
+
+    const confirmed = {
+      ...target,
+      PlayerName: String(pRow.player_name || target.PlayerName || pid),
+      BaseDiamond: baseDiamond,
+      BonusDiamond: bonusDiamond,
+      TotalDiamond: totalDiamond,
+      IsFirstDouble: isFirstDouble,
+      VipBefore: curVip,
+      VipAfter: nextVip,
+      VipEXP: nextVipExp,
+      Status: 1,
+      ConfirmedAt: now,
+      Reconciled: true,
+      ReconciledAt: now,
+      ReconcileNote: note || "Admin xác nhận & cộng Kim Cương",
+    };
+    chargeState.OrderHistory.unshift(confirmed);
+    chargeState.OrderHistory = chargeState.OrderHistory.slice(0, 100);
+    mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+    upsertGlobalChargeLedger(conn, confirmed);
+
+    return {
+      ok: true,
+      action,
+      orderId,
+      playerId: pid,
+      playerName: confirmed.PlayerName,
+      totalDiamond,
+      vipBefore: curVip,
+      vipAfter: nextVip,
+      order: normalizeChargeOrderRow(confirmed),
+    };
+  }
+
+  // Default: mark_verified
+  const verified = {
+    ...target,
+    Reconciled: true,
+    ReconciledAt: now,
+    ReconcileNote: note || target.ReconcileNote || "Đã đối soát hợp lệ",
+  };
+  const histIdx = chargeState.OrderHistory.findIndex((h) => String(h?.OrderId) === orderId);
+  if (histIdx >= 0) {
+    chargeState.OrderHistory[histIdx] = { ...chargeState.OrderHistory[histIdx], ...verified };
+    mp.saveSharedState(conn, pid, "player_charge_events", chargeState);
+  }
+  upsertGlobalChargeLedger(conn, verified);
+  return {
+    ok: true,
+    action: "mark_verified",
+    orderId,
+    playerId: pid,
+    playerName: verified.PlayerName,
+    order: normalizeChargeOrderRow(verified),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. Backup & Restore JSON
+// ---------------------------------------------------------------------------
+
+export function exportAdminBackup(conn) {
+  const now = nowTs();
+  return {
+    schemaVersion: 1,
+    exportedAt: formatVietnamTime(now),
+    systemConfig: getSystemConfig(conn),
+    events: getAdminEvents(conn),
+    modules: getAdminModules(conn),
+    notices: getAdminNotices(conn),
+    giftcodes: getGiftCodes(conn),
+    servers: getAdminServers(conn),
+    chatModeration: getChatModeration(conn),
+  };
+}
+
+export function importAdminBackup(conn, data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Dữ liệu backup JSON không hợp lệ!");
+  }
+  if (data.schemaVersion !== undefined && mp.safeInt(data.schemaVersion, 0) !== 1) {
+    throw new Error(`Phiên bản schemaVersion không được hỗ trợ: ${data.schemaVersion}`);
+  }
+
+  const restoredSections = [];
+  if (data.systemConfig && typeof data.systemConfig === "object" && !Array.isArray(data.systemConfig)) {
+    saveSystemConfig(conn, data.systemConfig);
+    restoredSections.push("systemConfig");
+  }
+  if (Array.isArray(data.events)) {
+    saveAdminEvents(conn, data.events);
+    restoredSections.push("events");
+  }
+  if (Array.isArray(data.modules)) {
+    saveAdminModules(conn, data.modules);
+    restoredSections.push("modules");
+  }
+  if (Array.isArray(data.notices)) {
+    saveAdminNotices(conn, data.notices);
+    restoredSections.push("notices");
+  }
+  if (Array.isArray(data.giftcodes)) {
+    saveGiftCodes(conn, data.giftcodes);
+    restoredSections.push("giftcodes");
+  }
+  if (Array.isArray(data.servers)) {
+    saveAdminServers(conn, data.servers);
+    restoredSections.push("servers");
+  }
+  if (data.chatModeration && typeof data.chatModeration === "object" && !Array.isArray(data.chatModeration)) {
+    saveChatModeration(conn, data.chatModeration);
+    restoredSections.push("chatModeration");
+  }
+
+  if (restoredSections.length === 0) {
+    throw new Error("File backup không chứa mục cấu hình hợp lệ nào!");
+  }
+
+  // Refresh live caches and bump sync version
+  getSystemConfig(conn);
+  getActiveTimedActivityOpenInfo(conn);
+  getEffectiveModulesInfo(conn);
+  const syncVersion = bumpLiveSyncVersion();
+
+  return {
+    ok: true,
+    schemaVersion: 1,
+    restoredSections,
+    syncVersion,
+  };
+}
+
+const DB_TABLE_DOCS = [
+  { name: "accounts", kind: "table", viName: "Tài khoản đăng nhập", pk: "account_id", idRule: "00000001+ (8 số tăng dần)", desc: "Lưu tên đăng nhập, mật khẩu băm, token đăng nhập nhanh và ngày tạo." },
+  { name: "sessions", kind: "table", viName: "Phiên đăng nhập", pk: "session_id", idRule: "16 chữ số ngẫu nhiên", desc: "Phiên kết nối hiện tại của người chơi (hết hạn sau 7 ngày)." },
+  { name: "players", kind: "table", viName: "Hồ sơ nhân vật", pk: "player_id", idRule: "00000001+ (8 số tăng dần)", desc: "Cấp độ, VIP, Vàng, Kim Cương, Lực Chiến, Thể Lực, Tinh Lực theo từng Server." },
+  { name: "player_slots", kind: "table", viName: "Đội hình 6 ô ra trận", pk: "(player_id, slot_id)", idRule: "slot 1..6 + FK mã số", desc: "6 vị trí ra trận và ID Tướng / 4 món Trang bị / 2 Bảo vật đang mặc." },
+  { name: "player_heroes", kind: "table", viName: "Kho Tướng sở hữu", pk: "id", idRule: "10000001+ (đầu số 1)", desc: "Danh sách từng Tướng của người chơi (cấp, bậc, luyện thể, chỉ số)." },
+  { name: "player_equips", kind: "table", viName: "Kho Trang bị", pk: "id", idRule: "20000001+ (đầu số 2)", desc: "Vũ khí, Mũ, Áo, Dây chuyền (mỗi món 1 dòng riêng để nâng cấp/tẩy luyện)." },
+  { name: "player_treasures", kind: "table", viName: "Kho Bảo vật", pk: "id", idRule: "30000001+ (đầu số 3)", desc: "Sách và Thú cưỡi của từng người chơi." },
+  { name: "player_goods", kind: "table", viName: "Túi đồ xếp chồng", pk: "(player_id, category, goods_model_id)", idRule: "id: 40000001+ (đầu số 4)", desc: "Đạo cụ, Mảnh tướng, Mảnh trang bị, Mảnh bảo vật, Nguyên liệu chuyển sinh." },
+  { name: "player_chapters", kind: "table", viName: "Tiến độ Chương ải", pk: "(player_id, chapter_id)", idRule: "chapter_id số nguyên", desc: "Số sao đạt được và trạng thái nhận rương của mỗi chương cốt truyện." },
+  { name: "player_battle_nodes", kind: "table", viName: "Chi tiết từng Ải", pk: "(player_id, mode, chapter_id, node_id)", idRule: "node_id số nguyên", desc: "Trạng thái mở/vượt ải, số sao và lượt đánh trong ngày." },
+  { name: "player_guides", kind: "table", viName: "Hướng dẫn tân thủ", pk: "(player_id, guide_id)", idRule: "guide_id số nguyên", desc: "Đánh dấu các bước hướng dẫn tân thủ đã hoàn thành." },
+  { name: "player_feature_state", kind: "table", viName: "Dữ liệu tính năng (JSON)", pk: "(player_id, feature)", idRule: "Đá 5x, Pet 6x, Mệnh 7x, Chiến Hồn 8x", desc: "Kho phụ dạng JSON (Đá, Pet, Chuyển sinh, Thần Binh, Bang Hội, Config Admin __global__)." },
+  { name: "player_lv_relation", kind: "table", viName: "Bảng EXP & mốc cấp", pk: "lv", idRule: "lv 1..120+", desc: "Bảng cấu hình EXP lên cấp và giới hạn ô trang bị/đá theo cấp." },
+  { name: "v_tai_khoan", kind: "view", viName: "View: Tài khoản dễ đọc", pk: "ma_tai_khoan", idRule: "View SQL Tiếng Việt", desc: "Xem nhanh Tài khoản với cột Tiếng Việt và thời gian giờ VN (+7)." },
+  { name: "v_ho_so_nguoi_choi", kind: "view", viName: "View: Hồ sơ Người chơi", pk: "ma_nguoi_choi", idRule: "View SQL Tiếng Việt", desc: "Nối accounts + players thành 1 bảng dễ đọc (Vàng, K.Cương, Lực Chiến)." },
+  { name: "v_doi_hinh_ra_tran", kind: "view", viName: "View: Đội hình 6 ô", pk: "(ma_nguoi_choi, vi_tri)", idRule: "View SQL Tiếng Việt", desc: "Xem Tướng và Trang bị/Bảo vật đang mặc ở từng ô 1..6." },
+  { name: "v_tuong_nguoi_choi", kind: "view", viName: "View: Tướng sở hữu", pk: "ma_tuong", idRule: "View SQL Tiếng Việt", desc: "Danh sách tướng kèm tên nhân vật chủ sở hữu." },
+  { name: "v_tui_do_nguoi_choi", kind: "view", viName: "View: Túi đồ hợp nhất", pk: "ma_vat_pham", idRule: "View SQL Tiếng Việt", desc: "Gộp Trang bị + Bảo vật + Vật phẩm xếp chồng vào 1 góc nhìn chung." },
+  { name: "v_tien_do_ai", kind: "view", viName: "View: Tiến độ Ải", pk: "(ma_nguoi_choi, ma_chuong)", idRule: "View SQL Tiếng Việt", desc: "Xem nhanh chương đã mở và tổng sao theo tên nhân vật." },
+  { name: "v_tinh_nang_nguoi_choi", kind: "view", viName: "View: Tính năng JSON", pk: "(ma_nguoi_choi, tinh_nang)", idRule: "View SQL Tiếng Việt", desc: "Theo dõi kích thước và nội dung JSON của từng tính năng & __global__." },
+];
+
+export function getDbOverviewAndPlayerInspector(conn, targetQuery = "") {
+  const cur = typeof conn?.cursor === "function" ? conn.cursor() : conn;
+  const schemaStats = [];
+  for (const item of DB_TABLE_DOCS) {
+    let rowCount = 0;
+    let available = true;
+    try {
+      const r = cur.execute(`SELECT COUNT(*) AS cnt FROM ${item.name}`).fetchone();
+      rowCount = Number(r?.cnt ?? r?.[0] ?? 0);
+    } catch {
+      available = false;
+    }
+    schemaStats.push({ ...item, rowCount, available });
+  }
+
+  let migrationMeta = null;
+  let legacyMapCount = 0;
+  try {
+    const mRow = cur
+      .execute("SELECT data_json FROM player_feature_state WHERE player_id = '__global__' AND feature = 'db_clean_id_v1'")
+      .fetchone();
+    if (mRow?.data_json) migrationMeta = JSON.parse(mRow.data_json);
+  } catch {
+    migrationMeta = null;
+  }
+  try {
+    const lRow = cur
+      .execute("SELECT data_json FROM player_feature_state WHERE player_id = '__global__' AND feature = 'legacy_account_id_map'")
+      .fetchone();
+    if (lRow?.data_json) {
+      const parsed = JSON.parse(lRow.data_json);
+      legacyMapCount = parsed && typeof parsed === "object" ? Object.keys(parsed).length : 0;
+    }
+  } catch {
+    legacyMapCount = 0;
+  }
+
+  let samplePlayers = [];
+  try {
+    samplePlayers = cur
+      .execute(
+        `SELECT ma_nguoi_choi, ma_tai_khoan, tai_khoan, may_chu, ten_nhan_vat, cap_do, cap_vip, vang, kim_cuong, luc_chien, hoat_dong_cuoi
+         FROM v_ho_so_nguoi_choi
+         WHERE NOT ((ma_nguoi_choi GLOB '9*' AND LENGTH(ma_nguoi_choi) = 8) OR ma_nguoi_choi LIKE 'bot-%')
+         ORDER BY luc_chien DESC, cap_do DESC LIMIT 25`
+      )
+      .fetchall();
+  } catch {
+    samplePlayers = [];
+  }
+
+  let inspected = null;
+  const q = String(targetQuery || "").trim();
+  if (q) {
+    let profile = null;
+    try {
+      profile = cur
+        .execute(
+          `SELECT * FROM v_ho_so_nguoi_choi
+           WHERE ma_nguoi_choi = ? OR ma_tai_khoan = ? OR LOWER(ten_nhan_vat) = LOWER(?) OR LOWER(tai_khoan) = LOWER(?)
+           LIMIT 1`,
+          [q, q, q, q]
+        )
+        .fetchone();
+      if (!profile) {
+        profile = cur
+          .execute(
+            `SELECT * FROM v_ho_so_nguoi_choi
+             WHERE ten_nhan_vat LIKE ? OR tai_khoan LIKE ?
+             ORDER BY luc_chien DESC LIMIT 1`,
+            [`%${q}%`, `%${q}%`]
+          )
+          .fetchone();
+      }
+    } catch {
+      profile = null;
+    }
+    if (profile) {
+      const pid = String(profile.ma_nguoi_choi);
+      const safeAll = (sql, params) => {
+        try {
+          return cur.execute(sql, params).fetchall();
+        } catch {
+          return [];
+        }
+      };
+      const slots = safeAll(
+        "SELECT vi_tri, ma_tuong, model_tuong, luc_chien_o, mau, cong, thu, vu_khi_id, mu_id, ao_id, day_chuyen_id, sach_id, thu_cuoi_id FROM v_doi_hinh_ra_tran WHERE ma_nguoi_choi = ? ORDER BY vi_tri ASC",
+        [pid]
+      );
+      const heroes = safeAll(
+        "SELECT ma_tuong, model_tuong, cap, bac_dot_pha, luyen_the, sac_chien_hon, mau, cong, thu FROM v_tuong_nguoi_choi WHERE ma_nguoi_choi = ? ORDER BY cap DESC LIMIT 60",
+        [pid]
+      );
+      const items = safeAll(
+        "SELECT nhom_do, ma_vat_pham, ma_mau, cap_do, dot_pha, so_luong FROM v_tui_do_nguoi_choi WHERE ma_nguoi_choi = ? LIMIT 120",
+        [pid]
+      );
+      const chapters = safeAll(
+        "SELECT ma_chuong, tong_sao, da_vuot FROM v_tien_do_ai WHERE ma_nguoi_choi = ? ORDER BY ma_chuong ASC",
+        [pid]
+      );
+      const features = safeAll(
+        "SELECT tinh_nang, kich_thuoc_bytes, du_lieu_json FROM v_tinh_nang_nguoi_choi WHERE ma_nguoi_choi = ? ORDER BY tinh_nang ASC",
+        [pid]
+      ).map((f) => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(String(f.du_lieu_json || "{}"));
+        } catch {
+          parsed = String(f.du_lieu_json || "");
+        }
+        return {
+          tinh_nang: f.tinh_nang,
+          kich_thuoc_bytes: Number(f.kich_thuoc_bytes || 0),
+          preview: parsed,
+        };
+      });
+      inspected = { profile, slots, heroes, items, chapters, features };
+    }
+  }
+
+  return {
+    idConventions: [
+      { prefix: "00000001+", target: "accounts.account_id & players.player_id", meaning: "Tài khoản & Nhân vật thật (8 chữ số tăng dần)" },
+      { prefix: "10000001+", target: "player_heroes.id", meaning: "Tướng sở hữu (đầu số 1)" },
+      { prefix: "20000001+", target: "player_equips.id", meaning: "Trang bị Vũ khí / Mũ / Áo / Dây chuyền (đầu số 2)" },
+      { prefix: "30000001+", target: "player_treasures.id", meaning: "Bảo vật Sách / Thú cưỡi (đầu số 3)" },
+      { prefix: "40000001+", target: "player_goods.id", meaning: "Vật phẩm túi đồ & Mảnh (đầu số 4)" },
+      { prefix: "5x / 6x / 7x / 8x", target: "player_feature_state JSON", meaning: "Đá (5), Pet (6), Thần Mệnh (7), Chiến Hồn (8), Khác (85-89)" },
+      { prefix: "90000000+", target: "Bot / Test", meaning: "Tài khoản Test (90000000) & 12 Bot Đấu Trường (90000001..90000012)" },
+      { prefix: "16 chữ số", target: "sessions.session_id", meaning: "Token phiên đăng nhập thuần số bảo mật" },
+    ],
+    migrationMeta,
+    legacyMapCount,
+    schemaStats,
+    samplePlayers,
+    inspected,
+  };
+}

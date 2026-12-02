@@ -1,0 +1,2849 @@
+/**
+ * Database schema initialization, starter seeding, slot/hero/chapter/goods helpers,
+ * and SDK / ServerList handlers (Node.js + Cloudflare Workers compatible).
+ */
+
+import {
+  HERO_MODELS,
+  EQUIP_MODELS,
+  hashPw,
+  hashPwAsync,
+  hashPwFastAsync,
+  verifyPw,
+  verifyPwAsync,
+  loadItems,
+  normalizeHeroRebornId,
+  nowTs,
+  uuid4,
+} from "./runtime_env.js";
+import * as apk_config_engine from "./apk_config_engine.js";
+import * as apk_story_fap_engine from "./apk_story_fap_engine.js";
+import * as temp_unlimited_config from "./temp_unlimited_config.js";
+import * as admin_engine from "./admin_engine.js";
+import * as bot_players_engine from "./bot_players_engine.js";
+import * as mp from "./multiplayer_store.js";
+import {
+  nextSeqId,
+  nextAccountIdTurso,
+  nextNumericSecret,
+  nextNumericEntityId,
+  isCleanNumericId,
+  resolveLegacyAccountId,
+} from "./seq_id.js";
+
+export const PLAYER_LV_RELATION_DATA = [
+  [1, 0, 6, 10, 0, 10, 5, 0, 0, "", 0, 1],
+  [2, 5, 6, 11, 0, 10, 5, 0, 0, "", 0, 2],
+  [3, 25, 6, 12, 0, 10, 5, 0, 0, "", 0, 3],
+  [4, 55, 6, 13, 0, 10, 5, 0, 0, "", 0, 4],
+  [5, 95, 6, 14, 0, 10, 5, 0, 0, "", 0, 5],
+  [6, 150, 6, 15, 0, 10, 6, 0, 0, "", 0, 6],
+  [7, 270, 6, 16, 0, 10, 7, 0, 0, "", 0, 6],
+  [8, 410, 6, 17, 0, 10, 8, 0, 0, "", 0, 6],
+  [9, 570, 6, 18, 0, 10, 9, 0, 0, "", 0, 6],
+  [10, 1175, 6, 19, 0, 10, 10, 0, 0, "", 0, 6],
+  [11, 1710, 6, 20, 0, 10, 11, 0, 0, "", 0, 6],
+  [12, 2370, 6, 21, 0, 10, 12, 0, 15, "", 0, 6],
+  [13, 2865, 6, 22, 0, 10, 13, 0, 15, "", 0, 6],
+  [14, 3580, 6, 23, 0, 10, 14, 0, 15, "", 0, 6],
+  [15, 4545, 6, 24, 0, 10, 15, 0, 15, "", 0, 6],
+  [16, 5575, 6, 25, 0, 10, 16, 0, 15, "", 0, 6],
+  [17, 7115, 6, 26, 0, 10, 17, 0, 15, "", 0, 6],
+  [18, 8755, 6, 27, 0, 10, 18, 0, 15, "", 0, 6],
+  [19, 10985, 6, 28, 0, 10, 19, 0, 15, "", 0, 6],
+  [20, 13340, 6, 29, 0, 10, 20, 0, 15, "", 0, 6],
+  [21, 16645, 6, 30, 0, 10, 21, 0, 15, "", 0, 6],
+  [22, 20585, 6, 31, 0, 10, 22, 0, 15, "", 0, 6],
+  [23, 25665, 6, 32, 0, 10, 23, 0, 15, "", 0, 6],
+  [24, 31100, 6, 33, 0, 10, 24, 0, 15, "", 0, 6],
+  [25, 37800, 6, 34, 0, 10, 25, 0, 15, "", 0, 6],
+  [26, 45430, 6, 35, 0, 10, 26, 0, 15, "", 0, 6],
+  [27, 54070, 6, 36, 0, 10, 27, 0, 15, "", 0, 6],
+  [28, 63815, 6, 37, 0, 10, 28, 0, 15, "", 0, 6],
+  [29, 74760, 6, 38, 0, 10, 29, 0, 15, "", 0, 6],
+  [30, 88245, 6, 39, 0, 10, 30, 0, 15, "", 0, 6],
+  [31, 103885, 6, 40, 0, 10, 31, 0, 15, "", 0, 6],
+  [32, 123280, 6, 41, 0, 10, 32, 0, 15, "", 0, 6],
+  [33, 146660, 6, 42, 0, 10, 33, 0, 15, "", 0, 6],
+  [34, 176170, 6, 43, 0, 10, 34, 0, 15, "", 0, 6],
+  [35, 209760, 6, 44, 1, 10, 35, 0, 15, "", 0, 6],
+  [36, 247920, 6, 45, 1, 10, 36, 0, 15, "", 0, 6],
+  [37, 291200, 6, 46, 1, 10, 37, 0, 15, "", 3, 6],
+  [38, 340200, 6, 47, 1, 10, 38, 0, 15, "", 3, 6],
+  [39, 395595, 6, 48, 1, 10, 39, 0, 15, "", 3, 6],
+  [40, 458125, 6, 49, 2, 10, 40, 0, 15, "", 4, 6],
+];
+
+export const EMPTY_ENTITY_ID = "00000000-0000-0000-0000-000000000000";
+
+export const V600_PET_MODEL_IDS = [
+  24010101, 24010102, 24010103,
+  24010201, 24010202, 24010203,
+  24010301, 24010302, 24010303,
+  24010401, 24010402, 24010403, 24010404, 24010405, 24010406,
+  24010501, 24010502, 24010503, 24010504, 24010505, 24010506,
+  24010601, 24010602, 24010603, 24010604, 24010605, 24010606, 24010607,
+];
+const V600_PET_MODEL_SET = new Set(V600_PET_MODEL_IDS);
+const V600_PET_TIERS = {
+  1: [24010101, 24010102, 24010103],
+  2: [24010201, 24010202, 24010203],
+  3: [24010301, 24010302, 24010303],
+  4: [24010401, 24010402, 24010403, 24010404, 24010405, 24010406],
+  5: [24010501, 24010502, 24010503, 24010504, 24010505, 24010506],
+  6: [24010601, 24010602, 24010603, 24010604, 24010605, 24010606, 24010607],
+};
+
+function mapLegacyPetModelIdToV2(rawModelId, legacyColor = 1) {
+  const mid = Math.trunc(Number(rawModelId || 0));
+  if (V600_PET_MODEL_SET.has(mid)) return mid;
+  // Pet 1.0 IDs were 2401XX0Y where XX = pet index (01..27), Y = colorLV (1..7)
+  const inferredTier = Math.max(
+    1,
+    Math.min(6, Math.trunc(Number(legacyColor || (mid > 0 ? mid % 10 : 1))) || 1)
+  );
+  const bucket = V600_PET_TIERS[inferredTier] || V600_PET_TIERS[1];
+  const idx = mid > 0 ? Math.abs(Math.floor(mid / 100)) % bucket.length : 0;
+  return bucket[idx];
+}
+
+export function migratePlayerPetsV2(conn, playerId) {
+  const row = conn
+    .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'pet'", [playerId])
+    .fetchone();
+  if (!row || !row[0]) {
+    return { Pets: [], PetFormationInfo: { FormationStr: "1,2,3,4,5,6" }, MigratedToPet2: true };
+  }
+  const state = safeParseJson(row[0], {}) || {};
+  const rawPets = Array.isArray(state.Pets) ? state.Pets : [];
+  let changed = !state.MigratedToPet2;
+  const legacyBackup = [];
+
+  const migratedPets = rawPets.map((raw) => {
+    const p = raw && typeof raw === "object" ? raw : {};
+    const hasLegacyFields =
+      p.ModelId === undefined ||
+      !V600_PET_MODEL_SET.has(Math.trunc(Number(p.ModelId || 0))) ||
+      p.TalentInfoList === undefined ||
+      p.Layer === undefined;
+    if (hasLegacyFields) {
+      changed = true;
+      legacyBackup.push({ ...p });
+    }
+    const rawId = String(p.Id || "").trim();
+    const id = rawId && rawId !== EMPTY_ENTITY_ID && (isCleanNumericId(rawId) || rawId.length >= 8) ? rawId : nextNumericEntityId("6");
+    if (id !== rawId) changed = true;
+    const oldMid = p.ModelId ?? p.PetModelId ?? 24010101;
+    const modelId = mapLegacyPetModelIdToV2(oldMid, p.Color ?? 1);
+    const lv = Math.max(1, Math.min(100, Math.trunc(Number(p.Lv ?? 1)) || 1));
+    const talentList = Array.isArray(p.TalentInfoList) ? p.TalentInfoList : [];
+    const spentPts = talentList.reduce((acc, t) => acc + Math.max(0, Math.trunc(Number(t?.TalentNum ?? 0))), 0);
+    const defaultTotal = Math.max(spentPts, Math.floor((lv - 1) / 5));
+    const totalNum = Math.max(spentPts, Math.trunc(Number(p.TotalNum ?? defaultTotal)) || defaultTotal);
+    const canUseTalNum = Math.max(0, Math.trunc(Number(p.CanUseTalNum ?? (totalNum - spentPts))));
+    return {
+      Id: id,
+      ModelId: modelId,
+      Lv: lv,
+      Layer: Math.max(0, Math.trunc(Number(p.Layer ?? 0))),
+      CanUseTalNum: canUseTalNum,
+      TotalNum: totalNum,
+      BuffId: Math.trunc(Number(p.BuffId ?? 0)),
+      TalentInfoList: talentList,
+    };
+  });
+
+  const normalizeFormationStr = (rawStr) => {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(rawStr || "").split(",")) {
+      const n = Math.trunc(Number(part));
+      if (n >= 1 && n <= 6 && !seen.has(n)) {
+        seen.add(n);
+        out.push(n);
+      }
+    }
+    for (let i = 1; i <= 6; i++) {
+      if (!seen.has(i)) out.push(i);
+    }
+    return out.join(",");
+  };
+
+  if (!state.PetFormationInfo || typeof state.PetFormationInfo !== "object") {
+    state.PetFormationInfo = { FormationStr: "1,2,3,4,5,6" };
+    changed = true;
+  } else {
+    const normalizedForm = normalizeFormationStr(state.PetFormationInfo.FormationStr);
+    if (state.PetFormationInfo.FormationStr !== normalizedForm) {
+      state.PetFormationInfo.FormationStr = normalizedForm;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    if (legacyBackup.length > 0 && !state.LegacyPet1Backup) {
+      state.LegacyPet1Backup = legacyBackup;
+    }
+    state.Pets = migratedPets;
+    state.MigratedToPet2 = true;
+    conn.execute(
+      `INSERT INTO player_feature_state (player_id, feature, data_json)
+       VALUES (?, 'pet', ?)
+       ON CONFLICT(player_id, feature) DO UPDATE SET data_json = excluded.data_json`,
+      [playerId, JSON.stringify(state)]
+    );
+  }
+  return state;
+}
+
+function safeParseJson(txt, fallback) {
+  if (!txt) return fallback;
+  try {
+    return JSON.parse(txt);
+  } catch {
+    return fallback;
+  }
+}
+
+export function createSchemaTables(conn) {
+  const cursor = conn.cursor();
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS accounts (
+      account_id TEXT PRIMARY KEY,
+      account_key TEXT UNIQUE NOT NULL,
+      pw_salt TEXT NOT NULL,
+      pw_hash TEXT NOT NULL,
+      phone TEXT DEFAULT '',
+      handoff_token TEXT DEFAULT '',
+      udid TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      last_login_at INTEGER NOT NULL
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS sessions (
+      session_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      server_id INTEGER NOT NULL,
+      player_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS players (
+      player_id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      server_id INTEGER NOT NULL,
+      player_name TEXT NOT NULL DEFAULT '',
+      gender INTEGER NOT NULL DEFAULT 1,
+      is_new_player INTEGER NOT NULL DEFAULT 1,
+      lv INTEGER NOT NULL DEFAULT 1,
+      exp INTEGER NOT NULL DEFAULT 0,
+      vip INTEGER NOT NULL DEFAULT 0,
+      gold INTEGER NOT NULL DEFAULT 100000,
+      diamond INTEGER NOT NULL DEFAULT 0,
+      vit INTEGER NOT NULL DEFAULT 200,
+      vit_max INTEGER NOT NULL DEFAULT 200,
+      sta INTEGER NOT NULL DEFAULT 20,
+      sta_max INTEGER NOT NULL DEFAULT 20,
+      fap INTEGER NOT NULL DEFAULT 0,
+      hero_exp INTEGER NOT NULL DEFAULT 5000,
+      hero_coin INTEGER NOT NULL DEFAULT 0,
+      pvp_coin INTEGER NOT NULL DEFAULT 0,
+      credit INTEGER NOT NULL DEFAULT 0,
+      star_id INTEGER NOT NULL DEFAULT 0,
+      star_count INTEGER NOT NULL DEFAULT 0,
+      head_image_id INTEGER NOT NULL DEFAULT 12011004,
+      fashion_model_id INTEGER NOT NULL DEFAULT 0,
+      xy_cur_count INTEGER NOT NULL DEFAULT 0,
+      tower_count INTEGER NOT NULL DEFAULT 0,
+      last_login_time INTEGER NOT NULL,
+      UNIQUE(account_id, server_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_heroes (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL,
+      hero_model_id INTEGER NOT NULL,
+      lv INTEGER NOT NULL DEFAULT 1,
+      step INTEGER NOT NULL DEFAULT 0,
+      lianti_lv INTEGER NOT NULL DEFAULT 0,
+      warfare_color_lv INTEGER NOT NULL DEFAULT 0,
+      hp INTEGER NOT NULL,
+      ap INTEGER NOT NULL,
+      def INTEGER NOT NULL,
+      skills_json TEXT NOT NULL
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_slots (
+      player_id TEXT NOT NULL,
+      slot_id INTEGER NOT NULL,
+      hero_id TEXT DEFAULT '',
+      hero_model_id INTEGER NOT NULL DEFAULT 0,
+      fap INTEGER NOT NULL DEFAULT 0,
+      fsp INTEGER NOT NULL DEFAULT 0,
+      ap INTEGER NOT NULL DEFAULT 0,
+      def INTEGER NOT NULL DEFAULT 0,
+      hp INTEGER NOT NULL DEFAULT 0,
+      weapon_id TEXT DEFAULT '',
+      helmet_id TEXT DEFAULT '',
+      clothes_id TEXT DEFAULT '',
+      necklace_id TEXT DEFAULT '',
+      book_id TEXT DEFAULT '',
+      horse_id TEXT DEFAULT '',
+      PRIMARY KEY(player_id, slot_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_equips (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL,
+      equip_model_id INTEGER NOT NULL,
+      lv INTEGER NOT NULL DEFAULT 1,
+      step INTEGER NOT NULL DEFAULT 0,
+      gold INTEGER NOT NULL DEFAULT 0,
+      ap_extra INTEGER NOT NULL DEFAULT 50,
+      hp_extra INTEGER NOT NULL DEFAULT 100,
+      def_extra INTEGER NOT NULL DEFAULT 20
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_treasures (
+      id TEXT PRIMARY KEY,
+      player_id TEXT NOT NULL,
+      treasure_model_id INTEGER NOT NULL,
+      lv INTEGER NOT NULL DEFAULT 1,
+      step INTEGER NOT NULL DEFAULT 0,
+      exp INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_goods (
+      player_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'props',
+      goods_model_id INTEGER NOT NULL,
+      num INTEGER NOT NULL,
+      PRIMARY KEY(player_id, category, goods_model_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_guides (
+      player_id TEXT NOT NULL,
+      guide_id INTEGER NOT NULL,
+      ordinal INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(player_id, guide_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_battle_nodes (
+      player_id TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'battle',
+      chapter_id INTEGER NOT NULL,
+      node_id INTEGER NOT NULL,
+      flag INTEGER NOT NULL,
+      fight_count INTEGER NOT NULL DEFAULT 0,
+      star_count INTEGER NOT NULL DEFAULT 0,
+      reset_fight_count INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(player_id, mode, chapter_id, node_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_chapters (
+      player_id TEXT NOT NULL,
+      chapter_id INTEGER NOT NULL,
+      star_count INTEGER NOT NULL DEFAULT 0,
+      if_pass INTEGER NOT NULL DEFAULT 0,
+      if_draw_box_a INTEGER NOT NULL DEFAULT 0,
+      if_draw_box_b INTEGER NOT NULL DEFAULT 0,
+      if_draw_box_c INTEGER NOT NULL DEFAULT 0,
+      can_draw_road_box_a INTEGER NOT NULL DEFAULT 0,
+      can_draw_road_box_b INTEGER NOT NULL DEFAULT 0,
+      can_draw_road_box_c INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(player_id, chapter_id)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_feature_state (
+      player_id TEXT NOT NULL,
+      feature TEXT NOT NULL,
+      data_json TEXT NOT NULL,
+      PRIMARY KEY(player_id, feature)
+    )
+  `);
+
+  cursor.execute(`
+    CREATE TABLE IF NOT EXISTS player_lv_relation (
+      lv INTEGER PRIMARY KEY,
+      exp_total INTEGER NOT NULL,
+      hero_slot_max INTEGER NOT NULL,
+      friend_max INTEGER NOT NULL,
+      star_sign_slot_max INTEGER NOT NULL,
+      star_sign_lv_max INTEGER NOT NULL,
+      treasure_lv_max INTEGER NOT NULL,
+      reward_diamond INTEGER NOT NULL DEFAULT 0,
+      reward_sta INTEGER NOT NULL DEFAULT 0,
+      reward_resource TEXT DEFAULT '',
+      new_wraith_slot_max INTEGER NOT NULL DEFAULT 0,
+      gem_slot_max INTEGER NOT NULL
+    )
+  `);
+
+  // Critical B-tree indexes to prevent full-table scans across all players on 0.1 vCPU
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_player_heroes_pid ON player_heroes(player_id)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_player_equips_pid ON player_equips(player_id)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_player_treasures_pid ON player_treasures(player_id)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_pid ON sessions(player_id)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_players_server_fap ON players(server_id, fap DESC)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_players_name ON players(player_name)");
+  cursor.execute("CREATE INDEX IF NOT EXISTS idx_player_goods_id ON player_goods(id)");
+}
+
+export function createReadableViews(conn) {
+  const cursor = typeof conn?.cursor === "function" ? conn.cursor() : conn;
+  const views = [
+    [
+      "v_tai_khoan",
+      `SELECT
+        account_id AS ma_tai_khoan,
+        account_key AS ten_dang_nhap,
+        phone AS so_dien_thoai,
+        udid AS thiet_bi,
+        datetime(created_at, 'unixepoch', '+7 hours') AS ngay_tao,
+        datetime(last_login_at, 'unixepoch', '+7 hours') AS dang_nhap_cuoi
+      FROM accounts`,
+    ],
+    [
+      "v_ho_so_nguoi_choi",
+      `SELECT
+        p.player_id AS ma_nguoi_choi,
+        p.account_id AS ma_tai_khoan,
+        a.account_key AS tai_khoan,
+        p.server_id AS may_chu,
+        p.player_name AS ten_nhan_vat,
+        p.lv AS cap_do,
+        p.vip AS cap_vip,
+        p.gold AS vang,
+        p.diamond AS kim_cuong,
+        p.fap AS luc_chien,
+        p.vit AS the_luc,
+        p.sta AS tinh_luc,
+        p.hero_exp AS exp_tuong,
+        datetime(p.last_login_time, 'unixepoch', '+7 hours') AS hoat_dong_cuoi
+      FROM players p
+      LEFT JOIN accounts a ON a.account_id = p.account_id`,
+    ],
+    [
+      "v_doi_hinh_ra_tran",
+      `SELECT
+        s.player_id AS ma_nguoi_choi,
+        COALESCE(p.player_name, '') AS ten_nhan_vat,
+        s.slot_id AS vi_tri,
+        s.hero_id AS ma_tuong,
+        s.hero_model_id AS model_tuong,
+        s.fap AS luc_chien_o,
+        s.hp AS mau,
+        s.ap AS cong,
+        s.def AS thu,
+        s.weapon_id AS vu_khi_id,
+        s.helmet_id AS mu_id,
+        s.clothes_id AS ao_id,
+        s.necklace_id AS day_chuyen_id,
+        s.book_id AS sach_id,
+        s.horse_id AS thu_cuoi_id
+      FROM player_slots s
+      LEFT JOIN players p ON p.player_id = s.player_id`,
+    ],
+    [
+      "v_tuong_nguoi_choi",
+      `SELECT
+        h.id AS ma_tuong,
+        h.player_id AS ma_nguoi_choi,
+        COALESCE(p.player_name, '') AS ten_nhan_vat,
+        h.hero_model_id AS model_tuong,
+        h.lv AS cap,
+        h.step AS bac_dot_pha,
+        h.lianti_lv AS luyen_the,
+        h.warfare_color_lv AS sac_chien_hon,
+        h.hp AS mau,
+        h.ap AS cong,
+        h.def AS thu
+      FROM player_heroes h
+      LEFT JOIN players p ON p.player_id = h.player_id`,
+    ],
+    [
+      "v_tui_do_nguoi_choi",
+      `SELECT 'trang_bi' AS nhom_do, id AS ma_vat_pham, player_id AS ma_nguoi_choi, equip_model_id AS ma_mau, lv AS cap_do, step AS dot_pha, 1 AS so_luong
+      FROM player_equips
+      UNION ALL
+      SELECT 'bao_vat' AS nhom_do, id AS ma_vat_pham, player_id AS ma_nguoi_choi, treasure_model_id AS ma_mau, lv AS cap_do, step AS dot_pha, 1 AS so_luong
+      FROM player_treasures
+      UNION ALL
+      SELECT category AS nhom_do, id AS ma_vat_pham, player_id AS ma_nguoi_choi, goods_model_id AS ma_mau, 1 AS cap_do, 0 AS dot_pha, num AS so_luong
+      FROM player_goods`,
+    ],
+    [
+      "v_tien_do_ai",
+      `SELECT
+        c.player_id AS ma_nguoi_choi,
+        COALESCE(p.player_name, '') AS ten_nhan_vat,
+        c.chapter_id AS ma_chuong,
+        c.star_count AS tong_sao,
+        c.if_pass AS da_vuot
+      FROM player_chapters c
+      LEFT JOIN players p ON p.player_id = c.player_id`,
+    ],
+    [
+      "v_tinh_nang_nguoi_choi",
+      `SELECT
+        f.player_id AS ma_nguoi_choi,
+        COALESCE(p.player_name, CASE WHEN f.player_id = '__global__' THEN '[TOAN HE THONG]' ELSE '' END) AS ten_nhan_vat,
+        f.feature AS tinh_nang,
+        LENGTH(f.data_json) AS kich_thuoc_bytes,
+        f.data_json AS du_lieu_json
+      FROM player_feature_state f
+      LEFT JOIN players p ON p.player_id = f.player_id`,
+    ],
+  ];
+  for (const [name, selectSql] of views) {
+    cursor.execute(`DROP VIEW IF EXISTS ${name}`);
+    cursor.execute(`CREATE VIEW ${name} AS ${selectSql}`);
+  }
+}
+
+export function ensureFullPlayerLvRelation(conn) {
+  const cursor = conn.cursor();
+  let curCount = 0;
+  let curMaxLv = 0;
+  try {
+    const row = cursor
+      .execute("SELECT COUNT(*) AS cnt, COALESCE(MAX(lv), 0) AS max_lv FROM player_lv_relation")
+      .fetchone();
+    curCount = Number(row?.cnt ?? 0);
+    curMaxLv = Number(row?.max_lv ?? 0);
+  } catch {
+    curCount = 0;
+    curMaxLv = 0;
+  }
+
+  let plvItems = [];
+  try {
+    const raw = apk_config_engine._load_items("PlayerLvRelation.json");
+    plvItems = Array.isArray(raw) ? raw : Object.values(raw || {});
+  } catch {
+    plvItems = [];
+  }
+
+  let plvSeed = plvItems
+    .filter((r) => r && typeof r === "object" && r.LV !== undefined && r.LV !== null)
+    .map((r) => [
+      Math.trunc(Number(r.LV ?? 1)),
+      Math.trunc(Number(r.EXPTotal ?? 0)),
+      Math.trunc(Number(r.heroSlotMax ?? 6)),
+      Math.trunc(Number(r.friendMax ?? 10)),
+      Math.trunc(Number(r.starSignSlotMax ?? 0)),
+      Math.trunc(Number(r.starSignLVMax ?? 10)),
+      Math.trunc(Number(r.treasureLVMax ?? 5)),
+      Math.trunc(Number(r.rewardDiamond ?? 0)),
+      Math.trunc(Number(r.rewardSTA ?? 0)),
+      String(r.rewardResource ?? ""),
+      Math.trunc(Number(r.newWraithSlotMax ?? 0)),
+      Math.trunc(Number(r.gemSlotMax ?? 1)),
+    ]);
+  if (plvSeed.length === 0) {
+    plvSeed = PLAYER_LV_RELATION_DATA;
+  }
+
+  const targetMaxLv = plvSeed.reduce((mx, row) => Math.max(mx, row[0]), 0);
+  const sampleRow = plvSeed.find((row) => row[0] === 53) || plvSeed[plvSeed.length - 1];
+  let sampleMatches = true;
+  if (sampleRow) {
+    try {
+      const dbSample = cursor
+        .execute("SELECT exp_total FROM player_lv_relation WHERE lv = ?", [sampleRow[0]])
+        .fetchone();
+      sampleMatches = Boolean(dbSample && Number(dbSample.exp_total ?? dbSample[0]) === Number(sampleRow[1]));
+    } catch {
+      sampleMatches = false;
+    }
+  }
+  if (curCount >= plvSeed.length && curMaxLv >= targetMaxLv && sampleMatches) {
+    return 0;
+  }
+
+  cursor.executemany(
+    `
+    INSERT OR REPLACE INTO player_lv_relation (
+      lv, exp_total, hero_slot_max, friend_max, star_sign_slot_max,
+      star_sign_lv_max, treasure_lv_max, reward_diamond, reward_sta,
+      reward_resource, new_wraith_slot_max, gem_slot_max
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    plvSeed
+  );
+  return plvSeed.length;
+}
+
+export function initDbSchema(conn) {
+  mp.invalidateGlobalStateCache();
+  createSchemaTables(conn);
+  const cursor = conn.cursor();
+  ensureFullPlayerLvRelation(conn);
+
+  const accRow = cursor
+    .execute("SELECT account_id FROM accounts WHERE account_key = ?", ["test@inuyasha.vn"])
+    .fetchone();
+  if (!accRow) {
+    seedTestAccount(cursor);
+  }
+
+  bot_players_engine.ensure_bot_players(conn);
+  conn.commit();
+}
+
+export function seedTestAccount(cursor) {
+  const accId = "90000000";
+  const pid = "90000000";
+  const now = nowTs();
+
+  // MD5("123456") = "e10adc3949ba59abbe56e057f20f883e"
+  const [salt, pwhash] = hashPw("e10adc3949ba59abbe56e057f20f883e");
+  const token = nextNumericSecret(20);
+
+  cursor.execute(
+    `
+    INSERT INTO accounts (account_id, account_key, pw_salt, pw_hash, phone, handoff_token, udid, created_at, last_login_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    [accId, "test@inuyasha.vn", salt, pwhash, "", token, "test_udid", now, now]
+  );
+
+  cursor.execute(
+    `
+    INSERT INTO players (
+      player_id, account_id, server_id, player_name, gender, is_new_player,
+      lv, exp, vip, gold, diamond, vit, vit_max, sta, sta_max, fap,
+      hero_exp, hero_coin, pvp_coin, credit, star_id, star_count, head_image_id,
+      fashion_model_id, xy_cur_count, tower_count, last_login_time
+    ) VALUES (?, ?, 1, ?, 1, 0, 35, 209760, 5, 888888, 9999, 120, 120, 50, 100, 12345, 5000, 2500, 2600, 0, 0, 0, 12010001, 0, 0, 0, ?)
+    `,
+    [pid, accId, "Huyền Thoại", now]
+  );
+
+  const heroesData = [
+    ["19000001", 12010001, 35, 3, 5000, 1200, 400],
+    ["19000002", 12011005, 35, 3, 5000, 1200, 400],
+    ["19000003", 12012005, 35, 3, 5000, 1200, 400],
+    ["19000004", 12011003, 35, 3, 5000, 1200, 400],
+    ["19000005", 12013005, 35, 3, 5000, 1200, 400],
+    ["19000006", 12011002, 1, 0, 5000, 1200, 400],
+  ];
+  for (const [hid, tpid, lv, step, hp, ap, df] of heroesData) {
+    const skills = JSON.stringify([{ id: tpid * 10 + 1, level: 1 }]);
+    cursor.execute(
+      `
+      INSERT INTO player_heroes (id, player_id, hero_model_id, lv, step, lianti_lv, warfare_color_lv, hp, ap, def, skills_json)
+      VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
+      `,
+      [hid, pid, tpid, lv, step, hp, ap, df, skills]
+    );
+  }
+
+  cursor.execute(
+    `INSERT INTO player_equips (id, player_id, equip_model_id, lv, step, gold, ap_extra, hp_extra, def_extra)
+     VALUES (?, ?, 13010701, 10, 0, 0, 50, 100, 20)`,
+    ["29000001", pid]
+  );
+  cursor.execute(
+    `INSERT INTO player_equips (id, player_id, equip_model_id, lv, step, gold, ap_extra, hp_extra, def_extra)
+     VALUES (?, ?, 13020701, 10, 0, 0, 50, 100, 20)`,
+    ["29000002", pid]
+  );
+
+  cursor.execute(
+    `INSERT INTO player_treasures (id, player_id, treasure_model_id, lv, step, exp)
+     VALUES (?, ?, 14010501, 1, 0, 0)`,
+    ["39000001", pid]
+  );
+  cursor.execute(
+    `INSERT INTO player_treasures (id, player_id, treasure_model_id, lv, step, exp)
+     VALUES (?, ?, 14020501, 1, 0, 0)`,
+    ["39000002", pid]
+  );
+
+  const goods = [
+    ["props", "49000001", 16050001, 99],
+    ["props", "49000002", 16050002, 50],
+    ["props", "49000003", 16050010, 15],
+    ["props", "49000004", 16050011, 50],
+    ["props", "49000005", 16050013, 5],
+    ["hero_debris", "49000006", 15010004, 10],
+    ["hero_debris", "49000007", 15010011, 15],
+  ];
+  for (const [cat, gid, gmid, num] of goods) {
+    cursor.execute(
+      `INSERT INTO player_goods (player_id, id, category, goods_model_id, num) VALUES (?, ?, ?, ?, ?)`,
+      [pid, gid, cat, gmid, num]
+    );
+  }
+
+  for (let idx = 1; idx <= 6; idx++) {
+    const hid = idx <= 5 ? heroesData[idx - 1][0] : "";
+    const hmid = idx <= 5 ? heroesData[idx - 1][1] : 0;
+    const fap = idx <= 5 ? 2469 : 0;
+    const fsp = idx <= 5 ? 500 : 0;
+    const ap = idx <= 5 ? 1200 : 0;
+    const df = idx <= 5 ? 400 : 0;
+    const hp = idx <= 5 ? 5000 : 0;
+    const wId = idx === 1 ? "29000001" : "";
+    const hId = idx === 1 ? "29000002" : "";
+    cursor.execute(
+      `INSERT INTO player_slots (player_id, slot_id, hero_id, hero_model_id, fap, fsp, ap, def, hp, weapon_id, helmet_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [pid, idx, hid, hmid, fap, fsp, ap, df, hp, wId, hId]
+    );
+  }
+
+  cursor.execute(
+    `INSERT INTO player_guides (player_id, guide_id, ordinal, updated_at) VALUES (?, 1, 999, ?)`,
+    [pid, now]
+  );
+  cursor.execute(
+    `INSERT INTO player_guides (player_id, guide_id, ordinal, updated_at) VALUES (?, 951, 3, ?)`,
+    [pid, now]
+  );
+  cursor.execute(
+    `INSERT INTO player_guides (player_id, guide_id, ordinal, updated_at) VALUES (?, 15, 999, ?)`,
+    [pid, now]
+  );
+
+  cursor.execute(
+    `INSERT INTO player_battle_nodes (player_id, mode, chapter_id, node_id, flag, fight_count, star_count)
+     VALUES (?, 'battle', 11, 1111, 2, 1, 3)`,
+    [pid]
+  );
+  cursor.execute(
+    `INSERT INTO player_battle_nodes (player_id, mode, chapter_id, node_id, flag, fight_count, star_count)
+     VALUES (?, 'battle', 11, 1112, 1, 0, 0)`,
+    [pid]
+  );
+  cursor.execute(
+    `INSERT INTO player_battle_nodes (player_id, mode, chapter_id, node_id, flag, fight_count, star_count)
+     VALUES (?, 'battle', 11, 1113, 0, 0, 0)`,
+    [pid]
+  );
+  cursor.execute(
+    `INSERT INTO player_chapters (player_id, chapter_id, star_count, if_pass, can_draw_road_box_a)
+     VALUES (?, 11, 3, 0, 0)`,
+    [pid]
+  );
+}
+
+export function saveGuideInfo(conn, playerId, guideInfoList) {
+  if (!playerId || !Array.isArray(guideInfoList) || guideInfoList.length === 0) {
+    return;
+  }
+  const now = nowTs();
+  for (const item of guideInfoList) {
+    if (!item || typeof item !== "object") continue;
+    const gid = parseInt(item.GuideId, 10);
+    const ordVal = parseInt(item.Ordinal, 10);
+    if (Number.isNaN(gid) || Number.isNaN(ordVal)) continue;
+
+    conn.execute(
+      `
+      INSERT INTO player_guides (player_id, guide_id, ordinal, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(player_id, guide_id) DO UPDATE SET
+        ordinal = MAX(player_guides.ordinal, excluded.ordinal),
+        updated_at = excluded.updated_at
+      `,
+      [playerId, gid, ordVal, now]
+    );
+  }
+}
+
+export function emptyEquipSlot() {
+  return { Id: EMPTY_ENTITY_ID, EquipModelId: 0, Lv: 0, Step: 0 };
+}
+
+export function emptyTreasureSlot() {
+  return { Id: EMPTY_ENTITY_ID, TreasureModelId: 0, Lv: 0, Step: 0 };
+}
+
+export function buildSlotInfo(conn, playerId, slotIds = null, preloaded = null) {
+  const cur = conn.cursor();
+  const eqRows = Array.isArray(preloaded?.eqRows)
+    ? preloaded.eqRows
+    : cur.execute("SELECT * FROM player_equips WHERE player_id = ?", [playerId]).fetchall();
+  const eqMap = Object.fromEntries(eqRows.map((r) => [r.id, { ...r }]));
+
+  const trRows = Array.isArray(preloaded?.trRows)
+    ? preloaded.trRows
+    : cur.execute("SELECT * FROM player_treasures WHERE player_id = ?", [playerId]).fetchall();
+  const trMap = Object.fromEntries(trRows.map((r) => [r.id, { ...r }]));
+
+  const featMap = preloaded?.featMap instanceof Map ? preloaded.featMap : null;
+  const readSlotFeature = (feat, fallback = {}) => {
+    if (featMap) {
+      const raw = featMap.get(feat);
+      if (raw && typeof raw === "object") return raw;
+      return raw ? safeParseJson(raw, fallback) : fallback;
+    }
+    const row = cur
+      .execute(
+        "SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = ?",
+        [playerId, feat]
+      )
+      .fetchone();
+    return row && row.data_json ? safeParseJson(row.data_json, fallback) : fallback;
+  };
+
+  const slotPropsMap = readSlotFeature("slot_props", {});
+  const slotGemsMap = readSlotFeature("slot_gems", {});
+
+  // Additive v600 slot attachments (GodindiaBig, GodindiaSmall on equips, Pet, Zhenjue)
+  const giState = readSlotFeature("v600_godindia", {});
+  const giBigById = Object.fromEntries(
+    (Array.isArray(giState.Big) ? giState.Big : []).map((b) => [String(b.Id), b])
+  );
+  const giSmallById = Object.fromEntries(
+    (Array.isArray(giState.Small) ? giState.Small : []).map((sm) => [String(sm.Id), sm])
+  );
+  const giBigSlots = giState.SlotBig && typeof giState.SlotBig === "object" ? giState.SlotBig : {};
+  const giSmallEquips = giState.EquipSmall && typeof giState.EquipSmall === "object" ? giState.EquipSmall : {};
+
+  const petState = readSlotFeature("pet", {});
+  const petById = Object.fromEntries(
+    (Array.isArray(petState.Pets) ? petState.Pets : []).map((pt) => [String(pt.Id), pt])
+  );
+  const slotPets = petState.SlotPets && typeof petState.SlotPets === "object" ? petState.SlotPets : {};
+
+  const zjState = readSlotFeature("v600_zhenjue", {});
+  const zjById = Object.fromEntries(
+    (Array.isArray(zjState.Items) ? zjState.Items : []).map((z) => [String(z.Id), z])
+  );
+  const slotZhenjue = zjState.SlotZhenjue && typeof zjState.SlotZhenjue === "object" ? zjState.SlotZhenjue : {};
+
+  const wfState = readSlotFeature("v600_warfare", {});
+  const wfSlotSpirits = wfState.SlotSpirits && typeof wfState.SlotSpirits === "object" ? wfState.SlotSpirits : {};
+  const gwState = readSlotFeature("v600_godweapon", {});
+  const gwSlots = gwState.Slots && typeof gwState.Slots === "object" ? gwState.Slots : {};
+  const wsState = readSlotFeature("warfarespirit", {});
+  const wsById = Object.fromEntries(
+    (Array.isArray(wsState.Items) ? wsState.Items : []).map((sp) => {
+      const mid = Math.trunc(Number(sp?.ModelId ?? sp?.WarfarespiritModelId ?? 0));
+      const expVal = Math.max(0, Math.trunc(Number(sp?.Exp ?? sp?.EXP ?? 0)));
+      return [
+        String(sp.Id),
+        {
+          ...sp,
+          Id: String(sp.Id),
+          ModelId: mid,
+          WarfarespiritModelId: mid,
+          Lv: Math.max(0, Math.trunc(Number(sp?.Lv ?? 0))),
+          Exp: expVal,
+          EXP: expVal,
+        },
+      ];
+    })
+  );
+
+  const slotRows = Array.isArray(preloaded?.slotRows)
+    ? preloaded.slotRows
+    : cur
+      .execute("SELECT * FROM player_slots WHERE player_id = ? ORDER BY slot_id ASC", [playerId])
+      .fetchall();
+  const filterSet = Array.isArray(slotIds) && slotIds.length > 0 ? new Set(slotIds) : null;
+  const slots = [];
+
+  for (const s of slotRows) {
+    if (filterSet !== null && !filterSet.has(s.slot_id)) continue;
+
+    const _eqObj = (colName) => {
+      const eid = s[colName] || "";
+      if (eid && eqMap[eid]) {
+        const e = eqMap[eid];
+        const smallId = giSmallEquips[String(e.id)] || "";
+        const smallObj = smallId && giSmallById[String(smallId)] ? giSmallById[String(smallId)] : {};
+        return {
+          Id: e.id,
+          EquipModelId: e.equip_model_id,
+          Lv: e.lv,
+          Step: Math.trunc(Number(e.step ?? 0)),
+          GodindiaSmall: smallObj,
+        };
+      }
+      return emptyEquipSlot();
+    };
+
+    const _trObj = (colName) => {
+      const tid = s[colName] || "";
+      if (tid && trMap[tid]) {
+        const t = trMap[tid];
+        return {
+          Id: t.id,
+          TreasureModelId: t.treasure_model_id,
+          Lv: t.lv,
+          Step: Math.trunc(Number(t.step ?? 0)),
+        };
+      }
+      return emptyTreasureSlot();
+    };
+
+    const rawGems = slotGemsMap[String(s.slot_id)];
+    const gemSlots =
+      Array.isArray(rawGems) && rawGems.length === 6
+        ? rawGems.map((g) => {
+          if (!g || !g.Id || String(g.Id) === EMPTY_ENTITY_ID) {
+            return { Id: EMPTY_ENTITY_ID, ModelId: 0 };
+          }
+          const mid = Math.trunc(Number(g.ModelId ?? g.GemModelId ?? 0));
+          const gType = mid > 0 ? ((Math.floor(mid / 1000) % 10) + 10) % 10 : 0;
+          const gLv = mid > 0 ? ((mid % 100) + 100) % 100 : 0;
+          return {
+            Id: String(g.Id),
+            ModelId: mid,
+            Lv: Math.trunc(Number(g.Lv ?? gLv)),
+            Limit: Math.trunc(Number(g.Limit ?? gType)),
+            GemType: Math.trunc(Number(g.GemType ?? gType)),
+          };
+        })
+        : Array.from({ length: 6 }, () => ({ Id: EMPTY_ENTITY_ID, ModelId: 0 }));
+
+    const bigId = giBigSlots[String(s.slot_id)] || "";
+    const bigObj = bigId && giBigById[String(bigId)] ? giBigById[String(bigId)] : {};
+    const petId = slotPets[String(s.slot_id)] || "";
+    const petObj = petId && petById[String(petId)] ? petById[String(petId)] : {};
+    const rawZj = Array.isArray(slotZhenjue[String(s.slot_id)]) ? slotZhenjue[String(s.slot_id)] : [];
+    const zjSlots = Array.from({ length: 6 }, (_, idx) => {
+      const zid = rawZj[idx];
+      return zid && zjById[String(zid)] ? zjById[String(zid)] : { Id: EMPTY_ENTITY_ID, ModelId: 0 };
+    });
+    const rawWs = s.hero_id && Array.isArray(wfSlotSpirits[String(s.hero_id)]) ? wfSlotSpirits[String(s.hero_id)] : [];
+    const wfSpiritSlots = Array.from({ length: 6 }, (_, idx) => {
+      const spid = rawWs[idx];
+      return spid && wsById[String(spid)]
+        ? wsById[String(spid)]
+        : { Id: EMPTY_ENTITY_ID, ModelId: 0, WarfarespiritModelId: 0, Lv: 0, EXP: 0 };
+    });
+
+    const slotObj = {
+      SlotId: s.slot_id,
+      HeroId: s.hero_id ? s.hero_id : EMPTY_ENTITY_ID,
+      HeroModelId: s.hero_model_id || 0,
+      FAP: s.fap,
+      Weapon: _eqObj("weapon_id"),
+      Helmet: _eqObj("helmet_id"),
+      Clothes: _eqObj("clothes_id"),
+      Necklace: _eqObj("necklace_id"),
+      Book: _trObj("book_id"),
+      Horse: _trObj("horse_id"),
+      Gem: gemSlots,
+      GodindiaBig: bigObj,
+      Pet: petObj,
+      Zhenjue: zjSlots,
+      Warfarespirit: wfSpiritSlots,
+    };
+
+    const rawGw = gwSlots[String(s.slot_id)];
+    if (rawGw && typeof rawGw === "object" && (Number(rawGw.IsActive || 0) > 0 || Number(rawGw.Lv || 0) > 0)) {
+      const gwLv = Math.max(0, Math.trunc(Number(rawGw.Lv || 0)));
+      const minExp = gwLv >= 1 ? 30 : 0;
+      slotObj.Godweapon = {
+        SlotId: s.slot_id,
+        Lv: gwLv,
+        UpNum: Math.max(0, Math.trunc(Number(rawGw.UpNum || 0))),
+        TotalExp: Math.max(minExp, Math.trunc(Number(rawGw.TotalExp || 0))),
+      };
+    }
+
+    if (s.hero_id) {
+      const cachedProp = slotPropsMap[String(s.slot_id)];
+      if (cachedProp && typeof cachedProp === "object" && !Array.isArray(cachedProp)) {
+        slotObj.Property = cachedProp;
+      } else {
+        slotObj.Property = {
+          FAP: s.fap,
+          FSP: s.fsp,
+          SPD: s.fsp,
+          HP: s.hp,
+          AP: s.ap,
+          DEF: s.def,
+          RP: 50,
+          AP1: 0, APR1: 0, AP2: s.ap, APR2: 0, APAdd: 0, APHero: 0, APHeroR: 0,
+          DEF1: 0, DEFR1: 0, DEF2: s.def, DEFR2: 0, DEFAdd: 0, DEFHero: 0, DEFHeroR: 0,
+          HP1: 0, HPR1: 0, HP2: s.hp, HPR2: 0, HPAdd: 0, HPHero: 0, HPHeroR: 0,
+          APToHPHeroR: 0,
+          HIT: 10000, DOD: 0, CRI: 0, TEN: 0,
+        };
+      }
+    }
+    slots.push(slotObj);
+  }
+  return slots;
+}
+
+let _equipArtifactByPartCache = null;
+function getEquipArtifactByPart() {
+  if (_equipArtifactByPartCache) return _equipArtifactByPartCache;
+  const byPart = { 1: [], 2: [], 3: [], 4: [] };
+  const raw = apk_config_engine._load_items("EquipArtifactRelation.json") || {};
+  const list = Array.isArray(raw) ? raw : Object.values(raw);
+  for (const r of list) {
+    if (!r || typeof r !== "object") continue;
+    const part = Math.trunc(Number(r.artifactModelID || 0));
+    if (byPart[part]) byPart[part].push(r);
+  }
+  for (const part of [1, 2, 3, 4]) {
+    byPart[part].sort(
+      (a, b) =>
+        (Math.trunc(Number(b.Lv || 0)) - Math.trunc(Number(a.Lv || 0))) ||
+        (Math.trunc(Number(b.needEquipNum || 0)) - Math.trunc(Number(a.needEquipNum || 0))) ||
+        (Math.trunc(Number(b.ID || 0)) - Math.trunc(Number(a.ID || 0)))
+    );
+  }
+  _equipArtifactByPartCache = byPart;
+  return byPart;
+}
+
+export function computeEquipArtifactInfo(conn, playerId, preloaded = null) {
+  const cur = conn.cursor();
+  const slotRows = Array.isArray(preloaded?.slotRows)
+    ? preloaded.slotRows
+    : cur.execute("SELECT hero_id, weapon_id, helmet_id, clothes_id, necklace_id FROM player_slots WHERE player_id = ?", [playerId]).fetchall();
+  const eqRows = Array.isArray(preloaded?.eqRows)
+    ? preloaded.eqRows
+    : cur.execute("SELECT id, equip_model_id, step FROM player_equips WHERE player_id = ?", [playerId]).fetchall();
+  const eqMap = Object.fromEntries(eqRows.map((r) => [String(r.id), r]));
+  const stepRows = apk_config_engine._load_items("EquipStepRelation.json") || {};
+  const byPart = getEquipArtifactByPart();
+
+  const partPinjis = { 1: [], 2: [], 3: [], 4: [] };
+  const equipPartCols = [
+    [1, "weapon_id"],
+    [2, "helmet_id"],
+    [3, "clothes_id"],
+    [4, "necklace_id"],
+  ];
+
+  for (const s of slotRows) {
+    if (!s?.hero_id) continue;
+    for (const [partId, col] of equipPartCols) {
+      const eid = String(s[col] || "");
+      if (!eid) continue;
+      const eq = eqMap[eid];
+      if (!eq) continue;
+      const emid = Math.trunc(Number(eq.equip_model_id || 0));
+      const em = EQUIP_MODELS[emid] || {};
+      const baseItemLv = Math.trunc(Number(em.itemLv || 0));
+      const stepTbl = stepRows[String(emid)];
+      const stepRow = stepTbl && typeof stepTbl === "object" ? stepTbl[String(Math.trunc(Number(eq.step || 0)))] : null;
+      const stepItemLv = Math.trunc(Number(stepRow?.itemLv || 0));
+      const pinji = baseItemLv + stepItemLv;
+      if (pinji > 0) partPinjis[partId].push(pinji);
+    }
+  }
+
+  const out = {};
+  for (const partId of [1, 2, 3, 4]) {
+    const list = partPinjis[partId];
+    let bestId = 0;
+    let bestLv = 0;
+    if (list.length > 0) {
+      const tiers = byPart[partId] || [];
+      for (const row of tiers) {
+        const needNum = Math.trunc(Number(row.needEquipNum || 6));
+        if (list.length < needNum) continue;
+        const needLv = Math.trunc(Number(row.needItemLv || 0));
+        let matched = 0;
+        for (let i = 0; i < list.length; i++) {
+          if (list[i] >= needLv) matched++;
+        }
+        if (matched >= needNum) {
+          bestId = Math.trunc(Number(row.ID || 0));
+          bestLv = Math.trunc(Number(row.Lv || 0));
+          break;
+        }
+      }
+    }
+    out[String(partId)] = { Id: bestId, Lv: bestLv, ArtifactModelId: partId };
+  }
+  return out;
+}
+
+export function recalcPlayerSlots(conn, playerId, opts = null) {
+  return apk_story_fap_engine.recalc_player_slots_apk(
+    conn,
+    playerId,
+    HERO_MODELS,
+    EQUIP_MODELS,
+    buildSlotInfo,
+    opts
+  );
+}
+
+export function computeRedDotInfo(conn, playerId, opts = null) {
+  const includeEquip = opts?.includeEquip !== false;
+  const needReward = opts?.needReward !== false;
+  const needDaily = opts?.needDaily !== false;
+  const featMap = opts?.featMap instanceof Map ? opts.featMap : null;
+  const red = {};
+
+  if (includeEquip) {
+    const cur = conn.cursor();
+    const equipped = new Set();
+    for (const s of cur
+      .execute(
+        "SELECT weapon_id, helmet_id, clothes_id, necklace_id FROM player_slots WHERE player_id = ?",
+        [playerId]
+      )
+      .fetchall()) {
+      for (const c of ["weapon_id", "helmet_id", "clothes_id", "necklace_id"]) {
+        if (s[c]) equipped.add(s[c]);
+      }
+    }
+
+    let q1Cnt = 0;
+    const eqList = Array.isArray(opts?.eqRows)
+      ? opts.eqRows
+      : cur.execute("SELECT id, equip_model_id, step FROM player_equips WHERE player_id = ?", [playerId]).fetchall();
+    for (const e of eqList) {
+      if (equipped.has(e.id) || (e.step || 0) > 0) continue;
+      const em = EQUIP_MODELS[Math.trunc(Number(e.equip_model_id))] || {};
+      if (Math.trunc(Number(em.colorLV ?? 0)) === 1) {
+        q1Cnt += 1;
+        if (q1Cnt >= 5) break;
+      }
+    }
+    if (q1Cnt >= 5) red["1400"] = 1;
+  }
+
+  if (needReward) {
+    let hasRow = false;
+    let rawJson = "";
+    if (featMap) {
+      hasRow = featMap.has("reward_center");
+      rawJson = featMap.get("reward_center") || "";
+    } else {
+      const rewardRow = conn
+        .execute(
+          "SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'reward_center'",
+          [playerId]
+        )
+        .fetchone();
+      if (rewardRow) {
+        hasRow = true;
+        rawJson = rewardRow.data_json ?? rewardRow[0] ?? "";
+      }
+    }
+    if (!hasRow) {
+      red["2400"] = 1;
+    } else {
+      // O(1) non-empty JSON array check avoids JSON.parse on 150KB+ reward_center on every RPC
+      const trimmed = String(rawJson || "").trim();
+      let hasLocalRewards = false;
+      if (trimmed.startsWith("[{")) {
+        hasLocalRewards = true;
+      } else if (trimmed && trimmed !== "[]") {
+        const rewardState = safeParseJson(trimmed, null);
+        hasLocalRewards = Array.isArray(rewardState) && rewardState.length > 0;
+      }
+      if (hasLocalRewards || admin_engine.hasPendingGlobalRewards(conn, playerId)) {
+        red["2400"] = 1;
+      }
+    }
+  }
+
+  if (needDaily) {
+    try {
+      let dailyRaw = null;
+      if (featMap) {
+        dailyRaw = featMap.has("daily_tasks") ? featMap.get("daily_tasks") : null;
+      } else {
+        const dailyRow = conn
+          .execute(
+            "SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'daily_tasks'",
+            [playerId]
+          )
+          .fetchone();
+        if (dailyRow) dailyRaw = dailyRow.data_json ?? dailyRow[0] ?? null;
+      }
+      if (dailyRaw) {
+        const dailyState = safeParseJson(dailyRaw, null);
+        if (dailyState && typeof dailyState === "object") {
+          const nowDay = Math.floor((nowTs() + 25200) / 86400);
+          if (Number(dailyState.Day) === nowDay) {
+            const hasClaimableTask = Array.isArray(dailyState.TasksInfo) &&
+              dailyState.TasksInfo.some((t) => Boolean(t?.CanDrawCredit));
+            const totalCred = Math.max(0, Number(dailyState.TotalCredit ?? 0));
+            const hasClaimableChest = Array.isArray(dailyState.RewardInfo) &&
+              dailyState.RewardInfo.some(
+                (c) => Number(c?.Status ?? 0) === 1 || (Number(c?.Status ?? 0) === 0 && totalCred >= Number(c?.NeedCredit ?? 999999))
+              );
+            if (hasClaimableTask || hasClaimableChest) {
+              red["3000"] = 1;
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore daily_tasks red dot error
+    }
+  }
+  return red;
+}
+
+export function getPlayerFullInit(conn, playerId, opts = {}) {
+  const cur = conn.cursor();
+  let pRow = cur.execute("SELECT * FROM players WHERE player_id = ?", [playerId]).fetchone();
+  if (!pRow) return {};
+
+  temp_unlimited_config.ensure_player_unlimited(conn, playerId);
+  checkLevelUp(conn, playerId, 0);
+  pRow = cur.execute("SELECT * FROM players WHERE player_id = ?", [playerId]).fetchone();
+  let pDict = { ...pRow };
+
+  const [protoChanged] = apk_story_fap_engine.sync_protagonist_for_star_id(
+    conn,
+    playerId,
+    Math.trunc(Number(pDict.star_id || 0)),
+    HERO_MODELS
+  );
+  // Single batch query for all player_feature_state rows (eliminates ~24 separate SELECTs)
+  const featMap = new Map();
+  for (const fr of cur
+    .execute("SELECT feature, data_json FROM player_feature_state WHERE player_id = ?", [playerId])
+    .fetchall()) {
+    featMap.set(String(fr.feature ?? fr[0]), fr.data_json ?? fr[1] ?? "");
+  }
+
+  const slotPropsRaw = featMap.get("slot_props");
+  const slotPropsCached = slotPropsRaw ? safeParseJson(slotPropsRaw, {}) : {};
+  const needSlotRecalc =
+    protoChanged ||
+    !Number.isFinite(Number(pDict.fap)) ||
+    Number(pDict.fap || 0) <= 0 ||
+    Math.trunc(Number(slotPropsCached?._v ?? 0)) !== apk_story_fap_engine.SLOT_PROPS_SCHEMA_VERSION;
+  if (needSlotRecalc) {
+    recalcPlayerSlots(conn, playerId);
+    pRow = cur.execute("SELECT * FROM players WHERE player_id = ?", [playerId]).fetchone();
+    pDict = { ...pRow };
+    const refreshedSp = cur
+      .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'slot_props'", [playerId])
+      .fetchone();
+    if (refreshedSp) featMap.set("slot_props", refreshedSp.data_json ?? refreshedSp[0] ?? "");
+  }
+
+  const guideRows = cur
+    .execute("SELECT guide_id, ordinal FROM player_guides WHERE player_id = ?", [playerId])
+    .fetchall();
+  const guides = Object.fromEntries(guideRows.map((row) => [String(row.guide_id), row.ordinal]));
+
+  const unlimitedVal = temp_unlimited_config.is_unlimited()
+    ? temp_unlimited_config.UNLIMITED_CURRENCY
+    : 0;
+  const now = nowTs();
+
+  const { guild: playerGuild } = mp.getPlayerGuild(conn, playerId, pDict.server_id);
+  const playerGuildId = playerGuild ? String(playerGuild.Id || EMPTY_ENTITY_ID) : EMPTY_ENTITY_ID;
+  const playerGuildName = playerGuild ? String(playerGuild.Name || "") : "";
+
+  const readFeatureJson = (feat, fallback) => {
+    const raw = featMap.get(feat);
+    return raw ? safeParseJson(raw, fallback) : fallback;
+  };
+
+  // Safe Pet 1.0 -> Pet 2.0 auto-migration (idempotent, preserves legacy backup)
+  const petStateV2 = migratePlayerPetsV2(conn, playerId);
+  if (petStateV2 && typeof petStateV2 === "object") {
+    featMap.set("pet", JSON.stringify(petStateV2));
+  }
+  const v600Wallet = readFeatureJson("v600_wallet", {}) || {};
+  const demonState = readFeatureJson("v600_demon", {}) || {};
+  const demonHeroes = demonState.Heroes && typeof demonState.Heroes === "object" ? demonState.Heroes : {};
+  const warfareState = readFeatureJson("v600_warfare", {}) || {};
+  const warfareHeroes = warfareState.Heroes && typeof warfareState.Heroes === "object" ? warfareState.Heroes : {};
+  const zhenjueState = readFeatureJson("v600_zhenjue", { Items: [] }) || { Items: [] };
+  const chipState = readFeatureJson("v600_chips", { Chips: [] }) || { Chips: [] };
+  const demonFashionState = readFeatureJson("v600_demon_fashions", { Items: [] }) || { Items: [] };
+  const godindiaState = readFeatureJson("v600_godindia", { Big: [], Small: [] }) || { Big: [], Small: [] };
+  const fashionState = readFeatureJson("fashion", { FashionInfo: [] }) || { FashionInfo: [] };
+  const upRedState = readFeatureJson("v600_upred", { Step: 0 }) || { Step: 0 };
+  const rebornState = readFeatureJson("reborn", { heroes: {} }) || { heroes: {} };
+  const rebornHeroes = rebornState.heroes && typeof rebornState.heroes === "object" ? rebornState.heroes : {};
+
+  const playerInfo = {
+    PlayerId: pDict.player_id,
+    PlayerName: pDict.player_name,
+    Lv: pDict.lv,
+    Exp: pDict.exp,
+    EXP: pDict.exp,
+    Vip: pDict.vip,
+    VIP: pDict.vip,
+    Gold: pDict.gold,
+    Diamond: pDict.diamond,
+    VIT: pDict.vit,
+    VITMaxNum: !temp_unlimited_config.is_unlimited() && Number(pDict.vit_max || 0) >= 99999 ? 200 : pDict.vit_max,
+    STA: pDict.sta,
+    STAMaxNum: !temp_unlimited_config.is_unlimited() && Number(pDict.sta_max || 0) >= 99999 ? 20 : pDict.sta_max,
+    FAP: Math.max(0, Math.trunc(Number(pDict.fap) || 0)),
+    HeroEXP: pDict.hero_exp,
+    HeroCoin: pDict.hero_coin,
+    PVPCoin: pDict.pvp_coin,
+    PvpCoin: pDict.pvp_coin,
+    Credit: pDict.credit,
+    StarId: pDict.star_id,
+    StarCount: pDict.star_count,
+    Gender: pDict.gender,
+    HeadImageId: pDict.head_image_id,
+    FashionModelId: Math.trunc(Number(pDict.fashion_model_id || fashionState.DressModelId || fashionState.FashionModelId || 0)),
+    IsNewPlayer: pDict.is_new_player,
+    StepCountList: guides,
+    ...(opts && typeof opts.sessionId === "string" && opts.sessionId.trim()
+      ? { Session: opts.sessionId.trim() }
+      : {}),
+    LastLoginTime: pDict.last_login_time,
+    GuildId: playerGuildId,
+    GuildName: playerGuildName,
+    XYCurCount: pDict.xy_cur_count,
+    TowerCount: pDict.tower_count,
+    ActivityName: "",
+    ActivityPic: "",
+    HasDrawSuccessReward: 0,
+    IfCharge: 0,
+    IsZhiZunFirstCharge: 0,
+    OpencontestState: 0,
+    Merit: unlimitedVal,
+    VITNextRecoverTime: now + 360,
+    STANextRecoverTime: now + 900,
+    VipEXP: 0,
+    PVPInterLv: 0,
+    IfDisableSendMsg: false,
+    RedBagFund: 0,
+    Contribution: 0,
+    GDDHCoin: unlimitedVal,
+    BossCoin: unlimitedVal,
+    GXCoin: unlimitedVal,
+    GXExp: 0,
+    ZBCoin: unlimitedVal,
+    PetCoin: Math.max(unlimitedVal, Math.trunc(Number(v600Wallet.PetCoin ?? 0))),
+    PetSoul: Math.max(unlimitedVal, Math.trunc(Number(v600Wallet.PetEXP ?? 0))),
+    PetEXP: Math.max(unlimitedVal, Math.trunc(Number(v600Wallet.PetEXP ?? 0))),
+    RebornCoin: Math.max(unlimitedVal, Math.trunc(Number(v600Wallet.RebornCoin ?? 0))),
+    GodDomainGlory: Math.max(unlimitedVal, Math.trunc(Number(v600Wallet.GodDomainGlory ?? 0))),
+    SvipState: Math.trunc(Number(v600Wallet.SvipState ?? 0)),
+    UpRedStep: Math.trunc(Number(upRedState.Step ?? 0)),
+    IsDefaultName: 0,
+    AppErrorLevel: 0,
+    MarqueeInterval: 60,
+  };
+
+  const heroes = [];
+  for (const h of cur
+    .execute("SELECT * FROM player_heroes WHERE player_id = ?", [playerId])
+    .fetchall()) {
+    const skills = h.skills_json
+      ? safeParseJson(h.skills_json, [{ id: h.hero_model_id * 10 + 1, level: 1 }])
+      : [{ id: h.hero_model_id * 10 + 1, level: 1 }];
+    const dMeta = demonHeroes[String(h.id)] || {};
+    const wfMeta = warfareHeroes[String(h.id)] || {};
+    const hmCfg = HERO_MODELS[h.hero_model_id] || null;
+    const rbMeta = rebornHeroes[String(h.id)] || null;
+    const rawRebornId = Math.trunc(Number(rbMeta?.RebornId ?? 0));
+    const rebornId = normalizeHeroRebornId(hmCfg, rawRebornId);
+    const rawSteps = Array.isArray(rbMeta?.RebornStepInfo) ? rbMeta.RebornStepInfo : [];
+    const rebornStepInfo = Array.from({ length: 4 }, (_, i) => {
+      const f = rawSteps.find((s) => Math.trunc(Number(s?.Num ?? 0)) === i + 1);
+      return { Num: i + 1, Status: Math.trunc(Number(f?.Status ?? 0)) ? 1 : 0 };
+    });
+    heroes.push({
+      Id: h.id,
+      HeroModelId: h.hero_model_id,
+      Lv: h.lv,
+      Step: h.step,
+      LiantiLv: h.lianti_lv,
+      WarfareColorLv: Math.max(Math.trunc(Number(h.warfare_color_lv ?? 0)), Math.trunc(Number(wfMeta.WarfareColorLv ?? 0))),
+      WarfareLv: Math.trunc(Number(wfMeta.WarfareLv ?? 0)),
+      UpRedStep: Math.trunc(Number(hmCfg?.specialType ?? 0)) === 255 ? Math.trunc(Number(upRedState.Step ?? 0)) : 0,
+      RebornId: rebornId,
+      RebornStepInfo: rebornStepInfo,
+      DemonLv: Math.min(20, Math.max(0, Math.trunc(Number(dMeta.DemonLv ?? 0)))),
+      DemonBuffId: Math.trunc(Number(dMeta.DemonBuffId ?? 0)),
+      DemonBuff: Array.isArray(dMeta.DemonBuff) ? dMeta.DemonBuff.join(",") : String(dMeta.DemonBuff || ""),
+      DemonFashion: String(dMeta.DemonFashion || EMPTY_ENTITY_ID),
+      DemonFashionModelId: Math.trunc(Number(dMeta.DemonFashionModelId ?? 0)),
+      HP: h.hp,
+      AP: h.ap,
+      DEF: h.def,
+      skills,
+    });
+  }
+
+  const eqRows = cur
+    .execute("SELECT * FROM player_equips WHERE player_id = ?", [playerId])
+    .fetchall();
+  const equips = eqRows.map((e) => ({
+    Id: e.id,
+    EquipModelId: e.equip_model_id,
+    Lv: e.lv,
+    Step: e.step,
+    Gold: e.gold,
+    APExtra: e.ap_extra,
+    HPExtra: e.hp_extra,
+    DEFExtra: e.def_extra,
+  }));
+
+  const trRows = cur
+    .execute("SELECT * FROM player_treasures WHERE player_id = ?", [playerId])
+    .fetchall();
+  const treasures = trRows.map((t) => ({
+    Id: t.id,
+    TreasureModelId: t.treasure_model_id,
+    Lv: t.lv,
+    Step: t.step,
+    EXP: t.exp,
+  }));
+
+  const slots = buildSlotInfo(conn, playerId, null, { featMap, eqRows, trRows });
+
+  const canonicalDebrisCategory = (gidNum) => {
+    if (gidNum >= 15010000 && gidNum < 15020000) return "hero_debris";
+    if (gidNum >= 15020000 && gidNum < 15030000) return "equip_debris";
+    if (gidNum >= 15050000 && gidNum < 15070000) return "zhenjue_debris";
+    if (gidNum >= 15070000 && gidNum < 15080000) return "pet_debris";
+    if (gidNum >= 15080000 && gidNum < 15090000) return "demon_fashion_debris";
+    if (gidNum >= 27010000 && gidNum < 27020000) return "reborn_goods";
+    return null;
+  };
+
+  // Self-heal any split/mis-categorized debris rows in player_goods (e.g. 15070605 in 'props' + 'pet_debris')
+  const rawGoodsRows = cur
+    .execute("SELECT * FROM player_goods WHERE player_id = ?", [playerId])
+    .fetchall();
+  const healedBuckets = new Map();
+  let needsGoodsReload = false;
+  for (const g of rawGoodsRows) {
+    if (g.category === "treasure_debris") continue;
+    const gidNum = Math.trunc(Number(g.goods_model_id ?? 0));
+    const canon = canonicalDebrisCategory(gidNum);
+    if (canon && g.category !== canon) {
+      const addNum = Math.max(0, Math.trunc(Number(g.num ?? 0)));
+      const key = `${canon}:${gidNum}`;
+      healedBuckets.set(key, {
+        canon,
+        gidNum,
+        totalAdded: (healedBuckets.get(key)?.totalAdded || 0) + addNum,
+        oldCats: [...(healedBuckets.get(key)?.oldCats || []), g.category],
+      });
+    }
+  }
+  if (healedBuckets.size > 0) {
+    try {
+      for (const { canon, gidNum, totalAdded, oldCats } of healedBuckets.values()) {
+        for (const oc of new Set(oldCats)) {
+          cur.execute(
+            "DELETE FROM player_goods WHERE player_id = ? AND category = ? AND goods_model_id = ?",
+            [playerId, oc, gidNum]
+          );
+        }
+        if (totalAdded > 0) {
+          upsertPlayerGoods(conn, playerId, canon, gidNum, totalAdded);
+        }
+      }
+      needsGoodsReload = true;
+    } catch {
+      // fallback safely to raw rows below
+    }
+  }
+
+  const finalGoodsRows = needsGoodsReload
+    ? cur.execute("SELECT * FROM player_goods WHERE player_id = ?", [playerId]).fetchall()
+    : rawGoodsRows;
+
+  const goodsProps = [];
+  const goodsHeroDebris = [];
+  const goodsEquipDebris = [];
+  const goodsPetDebris = [];
+  const goodsZhenjueDebris = [];
+  const demonFashionDebris = [];
+  const treasureDebris = [];
+  const rebornGoodsList = [];
+  const misplacedGems = [];
+  const misplacedWs = [];
+  for (const g of finalGoodsRows) {
+    if (g.category === "treasure_debris") {
+      if (Math.trunc(Number(g.num ?? 0)) > 0) {
+        treasureDebris.push({
+          Id: g.id,
+          TreasureDebrisModelId: Math.trunc(Number(g.goods_model_id)),
+          Num: Math.trunc(Number(g.num)),
+        });
+      }
+      continue;
+    }
+    const gidNum = Math.trunc(Number(g.goods_model_id ?? 0));
+    const numVal = Math.trunc(Number(g.num ?? 0));
+    if (gidNum >= 20000000 && gidNum < 20010000) {
+      if (numVal > 0) misplacedGems.push(g);
+      continue;
+    }
+    if (gidNum >= 25020000 && gidNum < 25030000) {
+      if (numVal > 0) misplacedWs.push(g);
+      continue;
+    }
+    const item = { Id: g.id, GoodsModelId: gidNum, Num: numVal };
+    const effectiveCat = canonicalDebrisCategory(gidNum) || g.category;
+    if (effectiveCat === "hero_debris") {
+      goodsHeroDebris.push(item);
+    } else if (effectiveCat === "equip_debris") {
+      goodsEquipDebris.push(item);
+    } else if (effectiveCat === "pet_debris") {
+      goodsPetDebris.push(item);
+    } else if (effectiveCat === "zhenjue_debris") {
+      goodsZhenjueDebris.push(item);
+    } else if (effectiveCat === "demon_fashion_debris") {
+      demonFashionDebris.push(item);
+    } else if (effectiveCat === "reborn_goods") {
+      if (numVal > 0) {
+        rebornGoodsList.push({
+          Id: g.id,
+          ModelId: gidNum,
+          GoodsModelId: gidNum,
+          Num: numVal,
+        });
+      }
+    } else {
+      goodsProps.push(item);
+    }
+  }
+
+  let mateInfo = [];
+  const rawMates = readFeatureJson("mate_slots", null);
+  if (rawMates && typeof rawMates === "object" && !Array.isArray(rawMates)) {
+    mateInfo = Object.values(rawMates)
+      .filter((v) => v && typeof v === "object" && v.SlotId !== undefined && v.SlotId !== null)
+      .map((v) => ({
+        SlotId: Math.trunc(Number(v.SlotId)),
+        HeroId: String(v.HeroId || EMPTY_ENTITY_ID),
+        HeroModelId: Math.trunc(Number(v.HeroModelId || 0)),
+      }))
+      .sort((a, b) => a.SlotId - b.SlotId);
+  }
+
+  let slotFormation = Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`Formation${i}`, i]));
+  const sfRaw = readFeatureJson("slot_formation", null);
+  if (sfRaw && typeof sfRaw === "object" && !Array.isArray(sfRaw)) {
+    const vals = [1, 2, 3, 4, 5, 6].map((i) => Math.trunc(Number(sfRaw[`Formation${i}`] ?? 0)));
+    const uniq = new Set(vals);
+    if (uniq.size === 6 && [1, 2, 3, 4, 5, 6].every((n) => uniq.has(n))) {
+      slotFormation = Object.fromEntries([1, 2, 3, 4, 5, 6].map((i) => [`Formation${i}`, vals[i - 1]]));
+    }
+  }
+
+  let gemInfo = [];
+  const gemRaw = readFeatureJson("gems", null);
+  if (gemRaw && typeof gemRaw === "object" && Array.isArray(gemRaw.GemInfo)) {
+    gemInfo = gemRaw.GemInfo.map((g) => {
+      const mid = Math.trunc(Number(g?.ModelId ?? g?.GemModelId ?? 0));
+      const gType = mid > 0 ? ((Math.floor(mid / 1000) % 10) + 10) % 10 : 1;
+      const gLv = mid > 0 ? ((mid % 100) + 100) % 100 : 1;
+      return {
+        Id: String(g?.Id || nextNumericEntityId("5")),
+        ModelId: mid,
+        Lv: Math.trunc(Number(g?.Lv ?? gLv)),
+        Limit: Math.trunc(Number(g?.Limit ?? gType)),
+        GemType: Math.trunc(Number(g?.GemType ?? gType)),
+      };
+    });
+  }
+  try {
+    if (misplacedGems.length > 0) {
+      for (const mg of misplacedGems) {
+        const mid = Math.trunc(Number(mg.goods_model_id ?? mg[1] ?? 0));
+        const gType = ((Math.floor(mid / 1000) % 10) + 10) % 10 || 1;
+        const gLv = ((mid % 100) + 100) % 100 || 1;
+        const cnt = Math.min(500, Math.max(1, Math.trunc(Number(mg.num ?? mg[2] ?? 1))));
+        for (let i = 0; i < cnt; i++) {
+          gemInfo.push({ Id: nextNumericEntityId("5"), ModelId: mid, Lv: gLv, Limit: gType, GemType: gType });
+        }
+      }
+      conn.execute(
+        "DELETE FROM player_goods WHERE player_id = ? AND goods_model_id >= 20000000 AND goods_model_id < 20010000",
+        [playerId]
+      );
+      conn.execute(
+        "INSERT OR REPLACE INTO player_feature_state (player_id, feature, data_json) VALUES (?, ?, ?)",
+        [playerId, "gems", JSON.stringify({ GemInfo: gemInfo })]
+      );
+    }
+  } catch {
+    // ignore migration fallback
+  }
+
+  let warfarespiritInfo = [];
+  const wsRaw = readFeatureJson("warfarespirit", null);
+  if (wsRaw && typeof wsRaw === "object" && Array.isArray(wsRaw.Items)) {
+    warfarespiritInfo = wsRaw.Items.map((sp) => {
+      const mid = Math.trunc(Number(sp?.ModelId ?? sp?.WarfarespiritModelId ?? 25020001)) || 25020001;
+      const expVal = Math.max(0, Math.trunc(Number(sp?.Exp ?? sp?.EXP ?? 0)));
+      return {
+        Id: String(sp?.Id || nextNumericEntityId("8")),
+        WarfarespiritModelId: mid,
+        ModelId: mid,
+        Lv: Math.max(0, Math.trunc(Number(sp?.Lv ?? 0))),
+        Exp: expVal,
+        EXP: expVal,
+      };
+    });
+  }
+  try {
+    if (misplacedWs.length > 0) {
+      for (const mw of misplacedWs) {
+        const mid = Math.trunc(Number(mw.goods_model_id ?? mw[1] ?? 0));
+        const cnt = Math.min(500, Math.max(1, Math.trunc(Number(mw.num ?? mw[2] ?? 1))));
+        for (let i = 0; i < cnt; i++) {
+          warfarespiritInfo.push({ Id: nextNumericEntityId("8"), WarfarespiritModelId: mid, ModelId: mid, Lv: 0, Exp: 0, EXP: 0 });
+        }
+      }
+      conn.execute(
+        "DELETE FROM player_goods WHERE player_id = ? AND goods_model_id >= 25020000 AND goods_model_id < 25030000",
+        [playerId]
+      );
+      conn.execute(
+        "INSERT OR REPLACE INTO player_feature_state (player_id, feature, data_json) VALUES (?, ?, ?)",
+        [playerId, "warfarespirit", JSON.stringify({ Items: warfarespiritInfo })]
+      );
+    }
+  } catch {
+    // ignore migration fallback
+  }
+
+  const bagSizes = [
+    [1, 40], [2, 200], [3, 200], [4, 500], [5, 500], [6, 200], [7, 100], [8, 100], [9, 200],
+  ];
+  let bagExpands = {};
+  const bagRaw = readFeatureJson("bag", null);
+  if (bagRaw && typeof bagRaw === "object" && bagRaw.Expands && typeof bagRaw.Expands === "object") {
+    bagExpands = bagRaw.Expands;
+  }
+
+  return {
+    PlayerInfo: playerInfo,
+    HeroInfo: heroes,
+    EquipInfo: equips,
+    TreasureInfo: treasures,
+    GoodsPropsInfo: goodsProps,
+    GoodsHeroDebrisInfo: goodsHeroDebris,
+    GoodsEquipDebrisInfo: goodsEquipDebris,
+    GoodsPetDebrisInfo: goodsPetDebris,
+    GoodsZhenjueDebrisInfo: goodsZhenjueDebris,
+    SlotInfo: slots,
+    SlotFormationInfo: slotFormation,
+    TreasureDebrisInfo: treasureDebris,
+    OpencontestState: [],
+    MateInfo: mateInfo,
+    BagInfo: bagSizes.map(([bid, sz]) => {
+      const expandNum = Math.max(0, mp.safeInt(bagExpands[String(bid)], 0));
+      return {
+        BagModelId: bid,
+        Size: temp_unlimited_config.is_unlimited()
+          ? temp_unlimited_config.UNLIMITED_BAG_SIZE
+          : sz + expandNum * 5000,
+        // kích thước mở rộng túi tay ở rpc_progression_part.js:416 dòng này là trong file bagmodel.lua
+        ExpandNum: expandNum,
+      };
+    }),
+    ModulesInfo: admin_engine.getEffectiveModulesInfo(conn),
+    TaskInfo: [],
+    RedDotInfo: computeRedDotInfo(conn, playerId, { includeEquip: true, featMap, eqRows }),
+    GuideInfo: [],
+    SkillList: [],
+    StarSignInfo: [],
+    FashionInfo: Array.isArray(fashionState.FashionInfo) ? fashionState.FashionInfo : [],
+    GemInfo: gemInfo,
+    PetInfo: Array.isArray(petStateV2.Pets) ? petStateV2.Pets : [],
+    PetFormationInfo: petStateV2.PetFormationInfo || { FormationStr: "" },
+    ZhenjueInfo: Array.isArray(zhenjueState.Items)
+      ? zhenjueState.Items.map((z) => ({
+        ...z,
+        Step: Math.trunc(Number(z?.Step ?? 0)),
+        UpAttrRecord: Math.trunc(Number(z?.UpAttrRecord ?? 0)),
+        UpAttrData: z?.UpAttrData && typeof z.UpAttrData === "object" ? z.UpAttrData : {},
+        UpAttrDataTemp: z?.UpAttrDataTemp && typeof z.UpAttrDataTemp === "object" ? z.UpAttrDataTemp : {},
+      }))
+      : [],
+    ChipInfo: Array.isArray(chipState.Chips) ? chipState.Chips : [],
+    DemonFashion: Array.isArray(demonFashionState.Items) ? demonFashionState.Items : [],
+    DemonFashionDebris: demonFashionDebris,
+    GodindiaSmall: Array.isArray(godindiaState.Small) ? godindiaState.Small : [],
+    GodindiaBig: Array.isArray(godindiaState.Big) ? godindiaState.Big : [],
+    OnlineTime: 0,
+    ZoneInfo: { ZoneOffset: 25200 },
+    WarfarespiritInfo: warfarespiritInfo,
+    EquipArtifactInfo: computeEquipArtifactInfo(conn, playerId, { eqRows }),
+    RedBag: { WechatSelfEndTime: 0, WechatWorldEndTime: 0 },
+    RebornGoodsList: rebornGoodsList,
+    RebornnComposeStatus: [],
+    TimedActivityOpenInfo: admin_engine.getActiveTimedActivityOpenInfo(conn),
+  };
+}
+
+export function chapterBoxIds(chId, isRoad = false) {
+  const chInt = Math.trunc(Number(chId));
+  if (chInt >= 81) {
+    return {
+      [chInt * 10 + 1]: "a",
+      [chInt * 10 + 2]: "b",
+      [chInt * 10 + 3]: "c",
+    };
+  }
+  let chapter = {};
+  try {
+    const items = loadItems("BattleChapterModel.json") || {};
+    chapter = items[String(chInt)] || items[chInt] || {};
+  } catch {
+    return {};
+  }
+  const prefix = isRoad ? "roadBox" : "box";
+  const boxIds = {};
+  for (const suffix of ["a", "b", "c"]) {
+    const boxId = chapter[`${prefix}${suffix.toUpperCase()}ID`];
+    if (boxId) {
+      boxIds[Math.trunc(Number(boxId))] = suffix;
+    }
+  }
+  return boxIds;
+}
+
+export function resolveBoxSuffix(chId, boxId, isRoad = false) {
+  const map = chapterBoxIds(chId, isRoad);
+  if (map[boxId] !== undefined) return map[boxId];
+  return { 1: "a", 2: "b", 3: "c" }[boxId % 10] || "a";
+}
+
+let _BATTLE_NODE_GRAPH_CACHE = null;
+
+export function loadBattleNodeGraph() {
+  if (_BATTLE_NODE_GRAPH_CACHE !== null) {
+    return _BATTLE_NODE_GRAPH_CACHE;
+  }
+  const items = loadItems("BattleNodeModel.json") || {};
+  const rows = Array.isArray(items) ? [...items] : Object.values(items);
+  rows.sort((a, b) => {
+    const chDiff = Math.trunc(Number(a.chapterModelID)) - Math.trunc(Number(b.chapterModelID));
+    return chDiff !== 0 ? chDiff : Math.trunc(Number(a.ID)) - Math.trunc(Number(b.ID));
+  });
+
+  const validNodes = {};
+  const orderedIds = [];
+  const chapterFirstNode = {};
+  const chapterLastNode = {};
+  const chapterNodes = {};
+
+  for (const row of rows) {
+    const nodeId = Math.trunc(Number(row.ID));
+    const chapterId = Math.trunc(Number(row.chapterModelID));
+    validNodes[nodeId] = row;
+    orderedIds.push(nodeId);
+    if (!chapterNodes[chapterId]) chapterNodes[chapterId] = [];
+    chapterNodes[chapterId].push(nodeId);
+    chapterFirstNode[chapterId] =
+      chapterFirstNode[chapterId] === undefined
+        ? nodeId
+        : Math.min(nodeId, chapterFirstNode[chapterId]);
+    chapterLastNode[chapterId] =
+      chapterLastNode[chapterId] === undefined
+        ? nodeId
+        : Math.max(nodeId, chapterLastNode[chapterId]);
+  }
+
+  const nextNodeMap = {};
+  for (let i = 0; i < orderedIds.length - 1; i++) {
+    nextNodeMap[orderedIds[i]] = orderedIds[i + 1];
+  }
+  // Link last APK node (8020 = Chapter 70-10) seamlessly into infinite Chapter 71-1 (8111)
+  if (orderedIds.length > 0) {
+    nextNodeMap[orderedIds[orderedIds.length - 1]] = 8111;
+  }
+
+  _BATTLE_NODE_GRAPH_CACHE = [
+    validNodes,
+    nextNodeMap,
+    chapterFirstNode,
+    chapterLastNode,
+    chapterNodes,
+  ];
+  return _BATTLE_NODE_GRAPH_CACHE;
+}
+
+export function isValidStoryNodeId(nodeId) {
+  const nid = Math.trunc(Number(nodeId));
+  if (!Number.isFinite(nid) || nid <= 0) return false;
+  const [validNodes] = loadBattleNodeGraph();
+  if (nid in validNodes) return true;
+  const chId = Math.floor(nid / 100);
+  const ord = nid % 100;
+  return chId >= 81 && ord >= 11 && ord <= 20;
+}
+
+export function getStoryNodeRow(nodeId) {
+  const nid = Math.trunc(Number(nodeId));
+  const [validNodes] = loadBattleNodeGraph();
+  if (nid in validNodes) return validNodes[nid];
+  const chId = Math.floor(nid / 100);
+  const ord = nid % 100;
+  if (chId >= 81 && ord >= 11 && ord <= 20) {
+    const tplChId = 31 + ((chId - 81) % 50);
+    const tplNode = validNodes[tplChId * 100 + ord] || {};
+    return {
+      ...tplNode,
+      ID: nid,
+      name: `${chId - 10}-${ord - 10}`,
+      chapterModelID: chId,
+      starCount: 3,
+      guideType: 0,
+    };
+  }
+  return null;
+}
+
+export function getNextStoryNodeId(nodeId) {
+  const nid = Math.trunc(Number(nodeId));
+  const [, nextNodeMap] = loadBattleNodeGraph();
+  if (nid in nextNodeMap) return nextNodeMap[nid];
+  const chId = Math.floor(nid / 100);
+  const ord = nid % 100;
+  if (chId >= 81 && ord >= 11 && ord <= 20) {
+    return ord < 20 ? nid + 1 : (chId + 1) * 100 + 11;
+  }
+  return null;
+}
+
+export function getChapterFirstNodeId(chId) {
+  const cid = Math.trunc(Number(chId));
+  const [, , chapterFirstNode] = loadBattleNodeGraph();
+  if (chapterFirstNode[cid] !== undefined) return chapterFirstNode[cid];
+  return cid * 100 + 11;
+}
+
+export function getChapterLastNodeId(chId) {
+  const cid = Math.trunc(Number(chId));
+  const [, , , chapterLastNode] = loadBattleNodeGraph();
+  if (chapterLastNode[cid] !== undefined) return chapterLastNode[cid];
+  return cid * 100 + 20;
+}
+
+export function getChapterNodeIds(chId) {
+  const cid = Math.trunc(Number(chId));
+  const [, , , , chapterNodes] = loadBattleNodeGraph();
+  if (Array.isArray(chapterNodes[cid]) && chapterNodes[cid].length > 0) {
+    return chapterNodes[cid];
+  }
+  if (cid >= 81) {
+    return Array.from({ length: 10 }, (_, idx) => cid * 100 + 11 + idx);
+  }
+  return [];
+}
+
+export function repairPlayerBattleProgress(conn, playerId) {
+  const cur = conn.cursor();
+
+  const existingNodes = cur
+    .execute(
+      "SELECT chapter_id, node_id, flag, star_count FROM player_battle_nodes WHERE player_id = ? AND mode = 'battle'",
+      [playerId]
+    )
+    .fetchall();
+  const existingChapters = cur
+    .execute("SELECT chapter_id, if_pass, star_count FROM player_chapters WHERE player_id = ?", [
+      playerId,
+    ])
+    .fetchall();
+
+  const nodeMap = new Map();
+  for (const row of existingNodes) {
+    const nid = Math.trunc(Number(row.node_id));
+    if (!isValidStoryNodeId(nid)) {
+      cur.execute(
+        "DELETE FROM player_battle_nodes WHERE player_id = ? AND mode = 'battle' AND node_id = ?",
+        [playerId, row.node_id]
+      );
+      continue;
+    }
+    nodeMap.set(nid, {
+      chapter_id: Math.trunc(Number(row.chapter_id)),
+      flag: Math.trunc(Number(row.flag ?? 0)),
+      star_count: Math.trunc(Number(row.star_count ?? 0)),
+    });
+  }
+
+  const chapterMap = new Map();
+  for (const row of existingChapters) {
+    chapterMap.set(Math.trunc(Number(row.chapter_id)), {
+      if_pass: Math.trunc(Number(row.if_pass ?? 0)),
+      star_count: Math.trunc(Number(row.star_count ?? 0)),
+    });
+  }
+
+  for (const [nodeId, info] of Array.from(nodeMap.entries())) {
+    const nodeRow = getStoryNodeRow(nodeId);
+    if (info.flag !== 2 || !nodeRow) continue;
+    const chId = info.chapter_id;
+    const maxNodeStar = Math.max(1, Math.trunc(Number(nodeRow.starCount ?? 1)));
+    const clampedStar = Math.max(1, Math.min(maxNodeStar, info.star_count || 0));
+
+    if (info.star_count !== clampedStar) {
+      cur.execute(
+        "UPDATE player_battle_nodes SET star_count = ? WHERE player_id = ? AND mode = 'battle' AND chapter_id = ? AND node_id = ? AND flag = 2",
+        [clampedStar, playerId, chId, nodeId]
+      );
+      info.star_count = clampedStar;
+    }
+
+    if (nodeId === getChapterLastNodeId(chId)) {
+      const chInfo = chapterMap.get(chId);
+      if (!chInfo || chInfo.if_pass !== 1) {
+        cur.execute(
+          "INSERT INTO player_chapters (player_id, chapter_id, if_pass) VALUES (?, ?, 1) ON CONFLICT(player_id, chapter_id) DO UPDATE SET if_pass = 1",
+          [playerId, chId]
+        );
+        chapterMap.set(chId, { if_pass: 1, star_count: chInfo ? chInfo.star_count : 0 });
+      }
+      const nxt = getNextStoryNodeId(nodeId);
+      const nxtRow = nxt !== null ? getStoryNodeRow(nxt) : null;
+      if (nxt !== null && nxtRow) {
+        const nxtCh = Math.trunc(Number(nxtRow.chapterModelID));
+        const nxtInfo = nodeMap.get(nxt);
+        if (!nxtInfo || nxtInfo.flag < 1) {
+          cur.execute(
+            "INSERT INTO player_battle_nodes (player_id, mode, chapter_id, node_id, flag) VALUES (?, 'battle', ?, ?, 1) ON CONFLICT(player_id, mode, chapter_id, node_id) DO UPDATE SET flag = MAX(flag, 1)",
+            [playerId, nxtCh, nxt]
+          );
+          nodeMap.set(nxt, {
+            chapter_id: nxtCh,
+            flag: Math.max(1, nxtInfo ? nxtInfo.flag : 0),
+            star_count: nxtInfo ? nxtInfo.star_count : 0,
+          });
+        }
+        if (!chapterMap.has(nxtCh)) {
+          cur.execute(
+            "INSERT INTO player_chapters (player_id, chapter_id) VALUES (?, ?) ON CONFLICT(player_id, chapter_id) DO NOTHING",
+            [playerId, nxtCh]
+          );
+          chapterMap.set(nxtCh, { if_pass: 0, star_count: 0 });
+        }
+      }
+    }
+  }
+
+  for (const [chId, chInfo] of Array.from(chapterMap.entries())) {
+    const nodeIds = getChapterNodeIds(chId);
+    if (!Array.isArray(nodeIds) || nodeIds.length === 0) continue;
+    let totalStars = 0;
+    let allCleared = true;
+    for (const nid of nodeIds) {
+      const n = nodeMap.get(nid);
+      if (n && n.chapter_id === chId) {
+        totalStars += n.star_count;
+        if (n.flag < 2) allCleared = false;
+      } else {
+        allCleared = false;
+      }
+    }
+    if (allCleared || chInfo.if_pass === 1) {
+      if (chInfo.if_pass !== 1) {
+        cur.execute(
+          "UPDATE player_chapters SET if_pass = 1 WHERE player_id = ? AND chapter_id = ?",
+          [playerId, chId]
+        );
+        chInfo.if_pass = 1;
+      }
+      const lastNid = getChapterLastNodeId(chId);
+      const nxt = getNextStoryNodeId(lastNid);
+      const nxtRow = nxt !== null ? getStoryNodeRow(nxt) : null;
+      if (nxt !== null && nxtRow) {
+        const nxtCh = Math.trunc(Number(nxtRow.chapterModelID));
+        const nxtInfo = nodeMap.get(nxt);
+        if (!nxtInfo || nxtInfo.flag < 1) {
+          cur.execute(
+            "INSERT INTO player_battle_nodes (player_id, mode, chapter_id, node_id, flag) VALUES (?, 'battle', ?, ?, 1) ON CONFLICT(player_id, mode, chapter_id, node_id) DO UPDATE SET flag = MAX(flag, 1)",
+            [playerId, nxtCh, nxt]
+          );
+          nodeMap.set(nxt, {
+            chapter_id: nxtCh,
+            flag: Math.max(1, nxtInfo ? nxtInfo.flag : 0),
+            star_count: nxtInfo ? nxtInfo.star_count : 0,
+          });
+        }
+        if (!chapterMap.has(nxtCh)) {
+          cur.execute(
+            "INSERT INTO player_chapters (player_id, chapter_id) VALUES (?, ?) ON CONFLICT(player_id, chapter_id) DO NOTHING",
+            [playerId, nxtCh]
+          );
+          chapterMap.set(nxtCh, { if_pass: 0, star_count: 0 });
+        }
+      }
+    }
+    if (totalStars !== chInfo.star_count) {
+      cur.execute(
+        "UPDATE player_chapters SET star_count = ? WHERE player_id = ? AND chapter_id = ?",
+        [totalStars, playerId, chId]
+      );
+      chInfo.star_count = totalStars;
+    }
+  }
+}
+
+export function getChapterDict(conn, playerId, chapterId) {
+  const cur = conn.cursor();
+  const c = cur
+    .execute("SELECT * FROM player_chapters WHERE player_id = ? AND chapter_id = ?", [
+      playerId,
+      chapterId,
+    ])
+    .fetchone();
+  if (!c) {
+    return {
+      ChapterModelId: chapterId,
+      StarCount: 0,
+      IfPass: false,
+      IfDrawBoxA: false,
+      IfDrawBoxB: false,
+      IfDrawBoxC: false,
+      CanDrawRoadBoxA: 0,
+      CanDrawRoadBoxB: 0,
+      CanDrawRoadBoxC: 0,
+    };
+  }
+  return {
+    ChapterModelId: c.chapter_id,
+    StarCount: Math.trunc(Number(c.star_count || 0)),
+    IfPass: Boolean(c.if_pass),
+    IfDrawBoxA: Boolean(c.if_draw_box_a),
+    IfDrawBoxB: Boolean(c.if_draw_box_b),
+    IfDrawBoxC: Boolean(c.if_draw_box_c),
+    CanDrawRoadBoxA: Math.trunc(Number(c.can_draw_road_box_a || 0)),
+    CanDrawRoadBoxB: Math.trunc(Number(c.can_draw_road_box_b || 0)),
+    CanDrawRoadBoxC: Math.trunc(Number(c.can_draw_road_box_c || 0)),
+  };
+}
+
+const MAX_SAFE_STACK_NUM = 9000000000000000; // 9e15 (supports 10^15 giftcode/chest stacks safely)
+
+export function upsertPlayerGoods(conn, playerId, category, goodsModelId, delta) {
+  const cur = conn.cursor();
+  const safeDelta = Number.isFinite(Number(delta))
+    ? Math.max(-MAX_SAFE_STACK_NUM, Math.min(MAX_SAFE_STACK_NUM, Math.trunc(Number(delta))))
+    : 0;
+  const midInt = Math.trunc(Number(goodsModelId) || 0);
+  // Auto-normalize category on positive grants so debris can never split across 'props' and '*_debris'
+  if (safeDelta > 0 && category !== "treasure_debris") {
+    if (midInt >= 15070000 && midInt < 15080000) category = "pet_debris";
+    else if (midInt >= 15010000 && midInt < 15020000) category = "hero_debris";
+    else if (midInt >= 15020000 && midInt < 15030000) category = "equip_debris";
+    else if (midInt >= 15050000 && midInt < 15070000) category = "zhenjue_debris";
+    else if (midInt >= 15080000 && midInt < 15090000) category = "demon_fashion_debris";
+    else if (midInt >= 27010000 && midInt < 27020000) category = "reborn_goods";
+  }
+  const row = cur
+    .execute(
+      "SELECT id, num FROM player_goods WHERE player_id = ? AND category = ? AND goods_model_id = ?",
+      [playerId, category, goodsModelId]
+    )
+    .fetchone();
+
+  if (row) {
+    const curNum = Math.max(0, Math.min(MAX_SAFE_STACK_NUM, Math.trunc(Number(row.num) || 0)));
+    let newNum = Math.max(0, Math.min(MAX_SAFE_STACK_NUM, curNum + safeDelta));
+    if (temp_unlimited_config.is_unlimited() && category === "props" && safeDelta < 0) {
+      newNum = Math.max(temp_unlimited_config.UNLIMITED_ITEM_FLOOR, newNum);
+    }
+    if (newNum === 0) {
+      cur.execute(
+        "DELETE FROM player_goods WHERE player_id = ? AND category = ? AND goods_model_id = ?",
+        [playerId, category, goodsModelId]
+      );
+      return [];
+    }
+    cur.execute(
+      "UPDATE player_goods SET num = ? WHERE player_id = ? AND category = ? AND goods_model_id = ?",
+      [newNum, playerId, category, goodsModelId]
+    );
+    return [{ Id: row.id, GoodsModelId: goodsModelId, Num: newNum }];
+  }
+  if (safeDelta <= 0) return [];
+  const gid = nextSeqId(cur, "goods");
+  cur.execute(
+    "INSERT INTO player_goods (player_id, id, category, goods_model_id, num) VALUES (?, ?, ?, ?, ?)",
+    [playerId, gid, category, goodsModelId, safeDelta]
+  );
+  return [{ Id: gid, GoodsModelId: goodsModelId, Num: safeDelta }];
+}
+
+export function makeHeroRowAndDict(cur, playerId, hmid, lv = 1, step = 0) {
+  const hm = HERO_MODELS[hmid] || {};
+  let hp, ap, df;
+  if (hmid === 12011005) {
+    hp = 5000;
+    ap = 1200;
+    df = 400;
+  } else {
+    hp = Math.trunc(Number(hm.HPBase ?? 700) + Number(hm.HPUp ?? 70) * Math.max(0, lv - 1));
+    ap = Math.trunc(Number(hm.APBase ?? 100) + Number(hm.APUp ?? 10) * Math.max(0, lv - 1));
+    df = Math.trunc(Number(hm.DEFBase ?? 33) + Number(hm.DEFUp ?? 3) * Math.max(0, lv - 1));
+  }
+  const hid = nextSeqId(cur, "hero");
+  const skills = [{ id: hmid * 10 + 1, level: 1 }];
+  cur.execute(
+    `INSERT INTO player_heroes (id, player_id, hero_model_id, lv, step, hp, ap, def, skills_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [hid, playerId, hmid, lv, step, hp, ap, df, JSON.stringify(skills)]
+  );
+  return {
+    Id: hid,
+    HeroModelId: hmid,
+    Lv: lv,
+    Step: step,
+    LiantiLv: 0,
+    WarfareColorLv: 0,
+    WarfareLv: 0,
+    UpRedStep: 0,
+    DemonLv: 0,
+    DemonBuff: "",
+    DemonFashion: EMPTY_ENTITY_ID,
+    DemonFashionModelId: 0,
+    HP: hp,
+    AP: ap,
+    DEF: df,
+    skills,
+  };
+}
+
+const INF_BASE_LV = 120;
+const INF_BASE_EXP = 750104864;
+const INF_PREV_STEP = 26489904;
+const INF_STEP_DELTA = 471456;
+
+export function expTotalForLevel(lv) {
+  const n = Math.trunc(Number(lv) || 1);
+  if (n <= INF_BASE_LV) return null;
+  const k = n - INF_BASE_LV;
+  return INF_BASE_EXP + INF_PREV_STEP * k + (INF_STEP_DELTA / 2) * k * (k + 1);
+}
+
+export function calcInfiniteLevelFromExp(totalExp) {
+  const exp = Math.min(9000000000000000, Math.trunc(Number(totalExp) || 0));
+  if (exp < INF_BASE_EXP) return INF_BASE_LV;
+  const a = INF_STEP_DELTA / 2; // 235728
+  const b = INF_PREV_STEP + a;  // 26725632
+  const diff = exp - INF_BASE_EXP;
+  // Exact O(1) closed-form estimate + O(log k) binary search safety guard (max ~20 steps even at 10^15 EXP)
+  const est = Math.max(0, Math.floor((-b + Math.sqrt(b * b + 4 * a * diff)) / (2 * a)));
+  let lo = Math.max(0, est - 4);
+  let hi = est + 4;
+  while (expTotalForLevel(INF_BASE_LV + hi) <= exp) {
+    lo = hi;
+    hi = hi * 2 + 1;
+    if (hi > 1000000000) break;
+  }
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    if (expTotalForLevel(INF_BASE_LV + mid) <= exp) lo = mid;
+    else hi = mid - 1;
+  }
+  return INF_BASE_LV + lo;
+}
+
+export function checkLevelUp(conn, playerId, addedExp) {
+  const cur = conn.cursor();
+  const p = cur
+    .execute(
+      "SELECT lv, exp, sta, sta_max, vit, vit_max FROM players WHERE player_id = ?",
+      [playerId]
+    )
+    .fetchone();
+  if (!p) return {};
+
+  const oldLv = Number(p.lv || 1);
+  const newExp = Math.min(
+    MAX_SAFE_STACK_NUM,
+    Math.max(0, Math.trunc(Number(p.exp || 0)) + Math.trunc(Number(addedExp || 0)))
+  );
+  let computedLv = oldLv;
+  if (newExp >= INF_BASE_EXP) {
+    computedLv = calcInfiniteLevelFromExp(newExp);
+  } else {
+    const lvlRow = cur
+      .execute(
+        "SELECT lv, exp_total, reward_sta FROM player_lv_relation WHERE exp_total <= ? ORDER BY lv DESC LIMIT 1",
+        [newExp]
+      )
+      .fetchone();
+    computedLv = lvlRow ? Number(lvlRow.lv) : oldLv;
+  }
+  const newLv = Math.max(oldLv, computedLv);
+
+  let staReward = 0;
+  if (newLv > oldLv) {
+    if (oldLv < INF_BASE_LV) {
+      const stRow = cur
+        .execute(
+          "SELECT SUM(reward_sta) as tot_sta FROM player_lv_relation WHERE lv > ? AND lv <= ?",
+          [oldLv, Math.min(newLv, INF_BASE_LV)]
+        )
+        .fetchone();
+      staReward += stRow && stRow.tot_sta ? Number(stRow.tot_sta) : 0;
+    }
+    if (newLv > INF_BASE_LV) {
+      staReward += Math.max(0, newLv - Math.max(oldLv, INF_BASE_LV)) * 15;
+    }
+  }
+
+  const newSta = newLv >= 12 ? p.sta + staReward : p.sta;
+  cur.execute("UPDATE players SET exp = ?, lv = ?, sta = ? WHERE player_id = ?", [
+    newExp,
+    newLv,
+    newSta,
+    playerId,
+  ]);
+  const av = { Lv: newLv, EXP: newExp, Exp: newExp, STA: newSta };
+
+  if (newLv > oldLv) {
+    const protagonists = cur
+      .execute("SELECT id, hero_model_id, step FROM player_heroes WHERE player_id = ?", [playerId])
+      .fetchall();
+    let updatedSlot = false;
+    for (const pr of protagonists) {
+      const mid = Math.trunc(Number(pr.hero_model_id));
+      const hm = HERO_MODELS[mid] || {};
+      if (Math.trunc(Number(hm.specialType ?? 0)) === 255) {
+        const [hp, ap, df] = apk_story_fap_engine.compute_hero_base_stats(
+          mid,
+          newLv,
+          Math.trunc(Number(pr.step ?? 0)),
+          HERO_MODELS
+        );
+        cur.execute(
+          "UPDATE player_heroes SET lv = ?, hp = ?, ap = ?, def = ? WHERE id = ?",
+          [newLv, hp, ap, df, pr.id]
+        );
+        updatedSlot = true;
+      }
+    }
+    if (updatedSlot) {
+      const [slots, totalFap] = recalcPlayerSlots(conn, playerId);
+      av.SlotInfo = slots;
+      av.FAP = totalFap;
+    }
+    try {
+      const lvGain = newLv - oldLv;
+      const expRow = cur
+        .execute("SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'explore'", [playerId])
+        .fetchone();
+      const expState = expRow && (expRow.data_json ?? expRow[0]) ? JSON.parse(expRow.data_json ?? expRow[0]) : {};
+      const curRemain = Math.max(0, Number(expState.RemainNum ?? 15));
+      expState.RemainNum = curRemain + lvGain * 5;
+      if (expState.RemainNum >= Number(expState.MaxNum ?? 25)) expState.RecoverTime = 0;
+      cur.execute(
+        `INSERT INTO player_feature_state (player_id, feature, data_json)
+         VALUES (?, 'explore', ?)
+         ON CONFLICT(player_id, feature) DO UPDATE SET data_json = excluded.data_json`,
+        [playerId, JSON.stringify(expState)]
+      );
+    } catch {
+      // non-fatal explore bonus sync
+    }
+  }
+  return av;
+}
+
+function parseFormOrQueryParams(queryObj = {}, bodyStr = "") {
+  const params = {};
+  if (queryObj && typeof queryObj === "object") {
+    for (const [k, v] of Object.entries(queryObj)) {
+      if (Array.isArray(v)) params[k] = v.length > 0 ? String(v[0]) : "";
+      else if (v !== undefined && v !== null) params[k] = String(v);
+    }
+  }
+  if (bodyStr) {
+    try {
+      const sp = new URLSearchParams(bodyStr);
+      for (const [k, v] of sp.entries()) {
+        params[k] = v;
+      }
+    } catch {
+      // ignore non-form body
+    }
+  }
+  return params;
+}
+
+function parseSdkInputs(queryObj = {}, bodyStr = "") {
+  const params = parseFormOrQueryParams(queryObj, bodyStr);
+  const udidVal = params.udid || "";
+  if (params.appid === undefined && udidVal.includes("appid=")) {
+    const m = /appid=(\d+)$/.exec(udidVal);
+    if (m) {
+      params.appid = m[1];
+      params.udid = udidVal.slice(0, m.index);
+    }
+  }
+  const cleanStr = (v) =>
+    String(v ?? "")
+      .replace(/[\u0000\u00A0\u200B\uFEFF]/g, "")
+      .trim();
+  return {
+    params,
+    account: cleanStr(params.account || params.email || ""),
+    pwd: cleanStr(params.pwd || params.password || ""),
+    udid: cleanStr(params.udid || ""),
+  };
+}
+
+const SHARED_PLACEHOLDER_UDIDS = new Set([
+  "",
+  "0",
+  "1",
+  "null",
+  "undefined",
+  "unknown",
+  "default",
+  "guest",
+  "web_uuid_001",
+  "web_dev_001",
+  "web_imei_001",
+  "native-cpp-device",
+  "android-unknown",
+  "00000000",
+  "00000000-0000-0000-0000-000000000000",
+  "9774d56d682e549c",
+]);
+
+function makeSafeGuestKey(udid) {
+  const clean = String(udid || "").trim();
+  if (!clean || clean.length < 8 || SHARED_PLACEHOLDER_UDIDS.has(clean.toLowerCase())) {
+    return `guest_${nextNumericSecret(12)}`;
+  }
+  return `guest_${clean}`;
+}
+
+export async function handleSdkTursoRequest(turso, action, queryObj = {}, bodyStr = "") {
+  const { params, account, pwd, udid } = parseSdkInputs(queryObj, bodyStr);
+
+  if (action === "register") {
+    if (!account || !pwd) {
+      return { statusCode: 200, data: { State: -1110007, Message: "Account or password empty" } };
+    }
+    const [existing] = await turso.executeBatch([
+      { sql: "SELECT account_id FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?)", params: [account, account] },
+    ]);
+    if (existing?.rows?.length) {
+      return { statusCode: 200, data: { State: -1110006, Message: "Account already exists" } };
+    }
+    const accId = await nextAccountIdTurso(turso);
+    const [salt, pwhash] = await hashPwFastAsync(pwd);
+    const token = nextNumericSecret(16);
+    const now = nowTs();
+    await turso.executeBatch([
+      {
+        sql: `INSERT INTO accounts (account_id, account_key, pw_salt, pw_hash, phone, handoff_token, udid, created_at, last_login_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        params: [accId, account, salt, pwhash, params.phone || "", token, udid, now, now],
+      },
+    ]);
+    return {
+      statusCode: 200,
+      data: {
+        State: 1,
+        Message: "Thành công",
+        Result: { UserID: accId, Token: token, Session: token, PartnerId: "1" },
+      },
+    };
+  }
+
+  if (action === "login") {
+    const [res] = await turso.executeBatch([
+      { sql: "SELECT * FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?) LIMIT 1", params: [account, account] },
+    ]);
+    const row = res?.rows?.[0];
+    if (!row) {
+      return { statusCode: 200, data: { State: -1110001, Message: "Account does not exist" } };
+    }
+    if (!(await verifyPwAsync(pwd, row.pw_salt, row.pw_hash))) {
+      return { statusCode: 200, data: { State: -1110005, Message: "Password incorrect" } };
+    }
+    const rawToken = String(row.handoff_token || "").trim();
+    const token = (rawToken && rawToken !== "mock_session_active") ? rawToken : nextNumericSecret(20);
+    const now = nowTs();
+    if (!String(row.pw_hash || "").startsWith("v2m:")) {
+      const [, fastHash] = await hashPwFastAsync(pwd, row.pw_salt);
+      await turso.executeBatch([
+        {
+          sql: "UPDATE accounts SET handoff_token = ?, last_login_at = ?, pw_hash = ? WHERE account_id = ?",
+          params: [token, now, fastHash, row.account_id],
+        },
+      ]);
+    } else {
+      await turso.executeBatch([
+        {
+          sql: "UPDATE accounts SET handoff_token = ?, last_login_at = ? WHERE account_id = ?",
+          params: [token, now, row.account_id],
+        },
+      ]);
+    }
+    return {
+      statusCode: 200,
+      data: {
+        State: 1,
+        Message: "Thành công",
+        Result: { UserID: row.account_id, Token: token, Session: token, PartnerId: "1" },
+      },
+    };
+  }
+
+  if (action === "exists") {
+    const [res] = await turso.executeBatch([
+      { sql: "SELECT account_id FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?)", params: [account, account] },
+    ]);
+    if (res?.rows?.length) {
+      return { statusCode: 200, data: { State: 1, Message: "Thành công", Result: { UserID: "1" } } };
+    }
+    return { statusCode: 200, data: { State: -1110001, Message: "Account does not exist" } };
+  }
+
+  if (action === "default") {
+    const guestKey = makeSafeGuestKey(udid);
+    const [res] = await turso.executeBatch([
+      { sql: "SELECT * FROM accounts WHERE account_key = ?", params: [guestKey] },
+    ]);
+    const row = res?.rows?.[0];
+    const token = (row && String(row.handoff_token || "").trim()) || nextNumericSecret(16);
+    const now = nowTs();
+    let accId = "";
+    if (row) {
+      accId = row.account_id;
+      await turso.executeBatch([
+        {
+          sql: "UPDATE accounts SET handoff_token = ?, last_login_at = ? WHERE account_id = ?",
+          params: [token, now, accId],
+        },
+      ]);
+    } else {
+      accId = await nextAccountIdTurso(turso);
+      const [salt, pwhash] = await hashPwFastAsync("guest");
+      await turso.executeBatch([
+        {
+          sql: `INSERT INTO accounts (account_id, account_key, pw_salt, pw_hash, phone, handoff_token, udid, created_at, last_login_at)
+                VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)`,
+          params: [accId, guestKey, salt, pwhash, token, udid, now, now],
+        },
+      ]);
+    }
+    return {
+      statusCode: 200,
+      data: {
+        State: 1,
+        Message: "Thành công",
+        Result: { UserID: accId, Token: token, Session: token, PartnerId: "1" },
+      },
+    };
+  }
+
+  return { statusCode: 200, data: { State: 1, Message: "Thành công", Result: { UserID: "1" } } };
+}
+
+export async function handleSdkRequest(dbManager, action, queryObj = {}, bodyStr = "") {
+  const { params, account, pwd, udid } = parseSdkInputs(queryObj, bodyStr);
+
+  const conn = dbManager.getConnection();
+  try {
+    const cursor = conn.cursor();
+    if (action === "register") {
+      if (!account || !pwd) {
+        return {
+          statusCode: 200,
+          data: { State: -1110007, Message: "Account or password empty" },
+        };
+      }
+      if (
+        cursor
+          .execute("SELECT account_id FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?)", [account, account])
+          .fetchone()
+      ) {
+        return {
+          statusCode: 200,
+          data: { State: -1110006, Message: "Account already exists" },
+        };
+      }
+      const accId = nextSeqId(conn, "account");
+      const [salt, pwhash] = await hashPwFastAsync(pwd);
+      const token = nextNumericSecret(16);
+      const now = nowTs();
+      cursor.execute(
+        `INSERT INTO accounts (account_id, account_key, pw_salt, pw_hash, phone, handoff_token, udid, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [accId, account, salt, pwhash, params.phone || "", token, udid, now, now]
+      );
+      conn.commit();
+      return {
+        statusCode: 200,
+        data: {
+          State: 1,
+          Message: "Thành công",
+          Result: { UserID: accId, Token: token, Session: token, PartnerId: "1" },
+        },
+      };
+    }
+
+    if (action === "login") {
+      const row = cursor
+        .execute("SELECT * FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?) LIMIT 1", [account, account])
+        .fetchone();
+      if (!row) {
+        return {
+          statusCode: 200,
+          data: { State: -1110001, Message: "Account does not exist" },
+        };
+      }
+      if (!(await verifyPwAsync(pwd, row.pw_salt, row.pw_hash))) {
+        return {
+          statusCode: 200,
+          data: { State: -1110005, Message: "Password incorrect" },
+        };
+      }
+      const rawToken = String(row.handoff_token || "").trim();
+      const token = (rawToken && rawToken !== "mock_session_active") ? rawToken : nextNumericSecret(20);
+      const now = nowTs();
+      // Transparently upgrade legacy 100k-iter PBKDF2 hashes to fast v2m: (10k-iter) on login
+      if (!String(row.pw_hash || "").startsWith("v2m:")) {
+        const [newSalt, newHash] = await hashPwFastAsync(pwd);
+        cursor.execute(
+          "UPDATE accounts SET handoff_token = ?, last_login_at = ?, pw_salt = ?, pw_hash = ? WHERE account_id = ?",
+          [token, now, newSalt, newHash, row.account_id]
+        );
+      } else {
+        cursor.execute(
+          "UPDATE accounts SET handoff_token = ?, last_login_at = ? WHERE account_id = ?",
+          [token, now, row.account_id]
+        );
+      }
+      conn.commit();
+      return {
+        statusCode: 200,
+        data: {
+          State: 1,
+          Message: "Thành công",
+          Result: { UserID: row.account_id, Token: token, Session: token, PartnerId: "1" },
+        },
+      };
+    }
+
+    if (action === "exists") {
+      if (
+        cursor
+          .execute("SELECT account_id FROM accounts WHERE account_key = ? OR LOWER(account_key) = LOWER(?)", [account, account])
+          .fetchone()
+      ) {
+        return {
+          statusCode: 200,
+          data: { State: 1, Message: "Thành công", Result: { UserID: "1" } },
+        };
+      }
+      return {
+        statusCode: 200,
+        data: { State: -1110001, Message: "Account does not exist" },
+      };
+    }
+
+    if (action === "default") {
+      const guestKey = makeSafeGuestKey(udid);
+      const row = cursor
+        .execute("SELECT * FROM accounts WHERE account_key = ?", [guestKey])
+        .fetchone();
+      const token = (row && String(row.handoff_token || "").trim()) || nextNumericSecret(16);
+      const now = nowTs();
+      let accId = "";
+      if (row) {
+        accId = row.account_id;
+        cursor.execute(
+          "UPDATE accounts SET handoff_token = ?, last_login_at = ? WHERE account_id = ?",
+          [token, now, accId]
+        );
+      } else {
+        accId = nextSeqId(conn, "account");
+        const [salt, pwhash] = await hashPwFastAsync("guest");
+        cursor.execute(
+          `INSERT INTO accounts (account_id, account_key, pw_salt, pw_hash, phone, handoff_token, udid, created_at, last_login_at)
+           VALUES (?, ?, ?, ?, '', ?, ?, ?, ?)`,
+          [accId, guestKey, salt, pwhash, token, udid, now, now]
+        );
+      }
+      conn.commit();
+      return {
+        statusCode: 200,
+        data: {
+          State: 1,
+          Message: "Thành công",
+          Result: { UserID: accId, Token: token, Session: token, PartnerId: "1" },
+        },
+      };
+    }
+
+    return {
+      statusCode: 200,
+      data: { State: 1, Message: "Thành công", Result: { UserID: "1" } },
+    };
+  } finally {
+    conn.close();
+  }
+}
+
+function isNonTrivialAuthToken(val) {
+  if (typeof val !== "string") return false;
+  const s = val.trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  if (
+    s === "{}" ||
+    s === "[]" ||
+    low === "null" ||
+    low === "undefined" ||
+    s === "[object Object]" ||
+    low === "mock_session_active" ||
+    SHARED_PLACEHOLDER_UDIDS.has(low)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function extractServerlistCandidates(queryObj = {}, bodyStr = "") {
+  const params = parseFormOrQueryParams(queryObj, bodyStr);
+  const userIdParam = params.UserID || "";
+  const loginInfoParam = params.LoginInfo || "";
+  const cleanUid = typeof userIdParam === "string" ? userIdParam.trim() : String(userIdParam || "").trim();
+
+  let handoffToken = "";
+  if (loginInfoParam) {
+    const infoJson = safeParseJson(loginInfoParam, null);
+    if (infoJson && typeof infoJson === "object" && !Array.isArray(infoJson)) {
+      if (typeof infoJson.sessionId === "string" || typeof infoJson.sessionId === "number") {
+        const sid = String(infoJson.sessionId).trim();
+        if (isNonTrivialAuthToken(sid)) handoffToken = sid;
+      } else if (infoJson.sessionId && typeof infoJson.sessionId === "object") {
+        const nested = infoJson.sessionId.Session || infoJson.sessionId.Token || infoJson.sessionId.sessionId || "";
+        if (typeof nested === "string" && isNonTrivialAuthToken(nested)) handoffToken = nested.trim();
+      } else if (typeof infoJson.token === "string" && isNonTrivialAuthToken(infoJson.token)) {
+        handoffToken = infoJson.token.trim();
+      } else if (typeof infoJson.uid === "string" || typeof infoJson.uid === "number") {
+        const uid = String(infoJson.uid).trim();
+        if (isNonTrivialAuthToken(uid)) handoffToken = uid;
+      }
+    } else if (typeof loginInfoParam === "string" || typeof loginInfoParam === "number") {
+      const raw = String(loginInfoParam).trim();
+      if (isNonTrivialAuthToken(raw)) handoffToken = raw;
+    }
+  }
+  const safeUid = isNonTrivialAuthToken(cleanUid) ? cleanUid : "";
+  return {
+    handoffToken,
+    userIdParam: safeUid,
+    // Strictly prioritize secret handoffToken; never treat sequential account_id as sufficient proof alone.
+    cands: [...new Set([handoffToken].map((v) => String(v || "").trim()).filter(isNonTrivialAuthToken))],
+  };
+}
+
+function resolveChatHostPort(serverOrigin) {
+  try {
+    const u = new URL(serverOrigin || "http://127.0.0.1:8089");
+    const port = u.port || (u.protocol === "https:" ? "443" : "80");
+    return `${u.hostname}:${port}`;
+  } catch {
+    return "127.0.0.1:8089";
+  }
+}
+
+function buildServerlistResponse(serverOrigin, accountId, handoffToken, history, clientServers = null) {
+  const chatUrl = resolveChatHostPort(serverOrigin);
+  const serverRows =
+    Array.isArray(clientServers) && clientServers.length > 0
+      ? clientServers
+      : admin_engine.formatServersForClient(admin_engine.DEFAULT_SERVERS);
+  return {
+    statusCode: 200,
+    data: {
+      Code: 0,
+      Message: "Thành công",
+      Data: {
+        ServerHistory: history,
+        Server: serverRows.map((s) => ({
+          ServerID: s.ServerID,
+          ServerName: s.ServerName,
+          ServerUrl: serverOrigin,
+          ChatServerUrl: chatUrl,
+          ServerState: s.ServerState,
+          ServerHeat: s.ServerHeat,
+        })),
+        Resource: {},
+        UserInfo: {
+          UserID: accountId,
+          LoginInfo: handoffToken,
+          PartnerId: "1",
+        },
+      },
+    },
+  };
+}
+
+export async function handleServerlistTursoRequest(turso, bodyStr = "", serverOrigin = "http://127.0.0.1:8089", queryObj = {}) {
+  const { handoffToken, userIdParam, cands } = extractServerlistCandidates(queryObj, bodyStr);
+  let accountId = "";
+  let resolvedHandoff = "";
+  let history = [];
+  let clientServers = null;
+
+  const queries = [
+    {
+      sql: "SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'admin_servers'",
+      params: [mp.GLOBAL_SCOPE],
+    },
+    {
+      sql: "SELECT data_json FROM player_feature_state WHERE player_id = ? AND feature = 'legacy_account_id_map'",
+      params: [mp.GLOBAL_SCOPE],
+    },
+    // SECURITY: Match strictly by secret handoff_token (never by bare sequential account_id or email)
+    ...cands.map((cand) => ({
+      sql: `SELECT a.account_id, a.handoff_token, p.server_id
+            FROM accounts a
+            LEFT JOIN players p ON p.account_id = a.account_id
+            WHERE a.handoff_token = ? AND a.handoff_token != ''
+            ORDER BY CASE WHEN p.is_new_player = 0 THEN 0 ELSE 1 END ASC, p.last_login_time DESC`,
+      params: [cand],
+    })),
+  ];
+
+  const resList = await turso.executeBatch(queries);
+  const srvRow = resList?.[0]?.rows?.[0];
+  if (srvRow?.data_json) {
+    const parsed = safeParseJson(srvRow.data_json, null);
+    if (parsed) {
+      clientServers = admin_engine.formatServersForClient(parsed);
+    }
+  }
+  const legacyMap = safeParseJson(resList?.[1]?.rows?.[0]?.data_json, {});
+
+  if (cands.length > 0) {
+    const matchedRows = resList.slice(2).find((r) => r?.rows?.length)?.rows || [];
+    if (matchedRows.length > 0) {
+      const matchedAccId = String(matchedRows[0].account_id || "");
+      const mappedUid = userIdParam && legacyMap && typeof legacyMap === "object" ? String(legacyMap[userIdParam] || "") : "";
+      const uidMatches =
+        !userIdParam ||
+        userIdParam === matchedAccId ||
+        userIdParam === handoffToken ||
+        (mappedUid && mappedUid === matchedAccId);
+      if (uidMatches) {
+        accountId = matchedAccId;
+        if (isNonTrivialAuthToken(String(matchedRows[0].handoff_token || ""))) {
+          resolvedHandoff = String(matchedRows[0].handoff_token).trim();
+        }
+        const seen = new Set();
+        for (const r of matchedRows) {
+          const sid = Number(r.server_id || 0);
+          if (sid > 0 && !seen.has(sid)) {
+            seen.add(sid);
+            history.push(sid);
+          }
+        }
+      }
+    }
+  }
+  return buildServerlistResponse(serverOrigin, accountId, resolvedHandoff, history, clientServers);
+}
+
+export function handleServerlistRequest(dbManager, bodyStr = "", serverOrigin = "http://127.0.0.1:8089", queryObj = {}) {
+  const { handoffToken, userIdParam, cands } = extractServerlistCandidates(queryObj, bodyStr);
+  let accountId = "";
+  let resolvedHandoff = "";
+  let history = [];
+  let clientServers = null;
+
+  const conn = dbManager.getConnection();
+  try {
+    clientServers = admin_engine.getServerListForClient(conn);
+    const cur = conn.cursor();
+    let accRow = null;
+    // SECURITY: Match strictly by secret handoff_token (never leak handoff_token from bare UserID/email)
+    for (const cand of cands) {
+      accRow = cur
+        .execute(
+          "SELECT account_id, handoff_token FROM accounts WHERE handoff_token = ? AND handoff_token != '' LIMIT 1",
+          [cand]
+        )
+        .fetchone();
+      if (accRow) break;
+    }
+    if (accRow) {
+      const matchedAccId = String(accRow.account_id || "");
+      const mappedUid = userIdParam ? resolveLegacyAccountId(conn, userIdParam) : "";
+      const uidMatches =
+        !userIdParam ||
+        userIdParam === matchedAccId ||
+        userIdParam === handoffToken ||
+        (mappedUid && mappedUid === matchedAccId);
+      if (uidMatches) {
+        accountId = matchedAccId;
+        if (isNonTrivialAuthToken(String(accRow.handoff_token || ""))) {
+          resolvedHandoff = String(accRow.handoff_token).trim();
+        }
+        const rows = cur
+          .execute(
+            "SELECT server_id FROM players WHERE account_id = ? ORDER BY CASE WHEN is_new_player = 0 THEN 0 ELSE 1 END ASC, last_login_time DESC",
+            [accountId]
+          )
+          .fetchall();
+        for (const r of rows) {
+          const sid = Number(r.server_id || 0);
+          if (sid > 0 && !history.includes(sid)) history.push(sid);
+        }
+      }
+    }
+  } finally {
+    conn.close();
+  }
+
+  return buildServerlistResponse(serverOrigin, accountId, resolvedHandoff, history, clientServers);
+}
+
+// Snake_case compatibility aliases
+export const save_guide_info = saveGuideInfo;
+export const get_player_full_init = getPlayerFullInit;
+export const _empty_equip_slot = emptyEquipSlot;
+export const _empty_treasure_slot = emptyTreasureSlot;
+export const build_slot_info = buildSlotInfo;
+export const recalc_player_slots = recalcPlayerSlots;
+export const compute_red_dot_info = computeRedDotInfo;
+export const _chapter_box_ids = chapterBoxIds;
+export const _resolve_box_suffix = resolveBoxSuffix;
+export const _load_battle_node_graph = loadBattleNodeGraph;
+export const _repair_player_battle_progress = repairPlayerBattleProgress;
+export const get_chapter_dict = getChapterDict;
+export const upsert_player_goods = upsertPlayerGoods;
+export const make_hero_row_and_dict = makeHeroRowAndDict;
+export const check_level_up = checkLevelUp;
